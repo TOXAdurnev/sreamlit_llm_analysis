@@ -1,0 +1,25 @@
+# LLM-клиент (OpenAI-совместимый: OpenAI, Azure, OpenRouter, прокси, Ollama)
+openai>=1.40
+
+# Данные
+pandas>=2.2.3
+numpy>=2.1
+openpyxl>=3.1        # чтение/запись xlsx
+pyyaml>=6.0.1        # конфиги
+
+# Валидация конфигов и выходов LLM
+pydantic>=2.6
+
+# Прогон
+tqdm>=4.66           # прогресс-бар
+python-dotenv>=1.0   # ключи из .env
+
+# Метрики (§6)
+scikit-learn>=1.5    # classification report, confusion matrix
+rapidfuzz>=3.6       # fuzzy-сравнение текста
+matplotlib>=3.9      # графики
+
+# Тетрадка
+jupyterlab>=4.2
+ipykernel>=6.29
+ipywidgets>=8.1      # виджет-прогрессбар для tqdm в Jupyter

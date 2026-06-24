@@ -1,0 +1,86 @@
+"""Чтение входных данных и сохранение результатов (§1, §4)."""
+from __future__ import annotations
+
+from pathlib import Path
+
+import pandas as pd
+
+from .config import ModelConfig, OutputConfig
+
+
+def ensure_dir(path):
+    Path(path).mkdir(parents=True, exist_ok=True)
+
+
+def prepare_ids(df: pd.DataFrame, id_field) -> pd.DataFrame:
+    """Добавляет служебную колонку _id (ключ для джойна и чекпойнта)."""
+    df = df.copy()
+    if id_field == "auto":
+        df["_id"] = df.index.astype(str)
+    elif isinstance(id_field, list):
+        df["_id"] = df[id_field].astype(str).agg("||".join, axis=1)
+    else:
+        if id_field not in df.columns:
+            raise ValueError(f"id_field '{id_field}' нет в файле. Колонки: {list(df.columns)}")
+        df["_id"] = df[id_field].astype(str)
+    dups = int(df["_id"].duplicated().sum())
+    if dups:
+        print(f"[!] В ключе {dups} дублей — джойн может размножить строки. Проверь id_field.")
+    return df
+
+
+def read_input(model_cfg: ModelConfig) -> pd.DataFrame:
+    ic = model_cfg.input
+    p = str(ic.file).lower()
+    if p.endswith((".xlsx", ".xls")):
+        df = pd.read_excel(ic.file, sheet_name=ic.sheet)
+    else:
+        df = pd.read_csv(ic.file)
+    if ic.limit and ic.limit > 0:
+        df = df.head(ic.limit)
+    # частая ловушка: в xlsx ячейка, начинающаяся с '=', читается как формула → NaN
+    for f in ic.input_fields:
+        if f in df.columns and df[f].isna().all():
+            print(f"[!] Входная колонка '{f}' полностью пустая (все NaN). "
+                  "Если вход — xlsx и текст начинается с '=', Excel принял его за формулу. "
+                  "Сохрани файл как CSV или убедись, что ячейки не начинаются с '='.")
+    return prepare_ids(df, ic.id_field)
+
+
+def build_merged(original_df, results_df, judge_df=None) -> pd.DataFrame:
+    """Исходник + результаты (+ судья) по ключу _id — готовый файл для выгрузки и метрик."""
+    merged = original_df.merge(results_df, on="_id", how="left", suffixes=("", "_res"))
+    if judge_df is not None and len(judge_df):
+        merged = merged.merge(judge_df, on="_id", how="left", suffixes=("", "_judge"))
+    return merged
+
+
+def _write_xlsx_safe(df: pd.DataFrame, path: str, sheet_name: str = "results"):
+    """Пишет xlsx и чинит ячейки, которые openpyxl принял за формулы.
+
+    Текст, начинающийся с '=' (напр. '=== Диалог N ==='), openpyxl сохраняет как
+    формулу и при повторном чтении он теряется. Помечаем такие ячейки как строки.
+    """
+    from openpyxl import load_workbook
+    with pd.ExcelWriter(path, engine="openpyxl") as xl:
+        df.to_excel(xl, sheet_name=sheet_name, index=False)
+    wb = load_workbook(path)
+    changed = False
+    for ws in wb.worksheets:
+        for row in ws.iter_rows():
+            for c in row:
+                if c.data_type == "f" and isinstance(c.value, str):
+                    c.data_type = "s"
+                    changed = True
+    if changed:
+        wb.save(path)
+
+
+def save_results(merged: pd.DataFrame, output_cfg: OutputConfig) -> str:
+    ensure_dir(output_cfg.dir)
+    path = str(Path(output_cfg.dir) / output_cfg.results_file)
+    if path.lower().endswith(".csv"):
+        merged.to_csv(path, index=False, encoding="utf-8-sig")
+    else:
+        _write_xlsx_safe(merged, path)
+    return path

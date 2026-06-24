@@ -1,0 +1,53 @@
+# ============================================================
+#  §1. Конфиг модели + входных данных
+# ============================================================
+
+# Провайдер: openai (любой OpenAI-совместимый эндпоинт) | mock (без API, для теста пайплайна)
+provider: openai
+
+# Имя модели у твоего провайдера
+model: gpt-4o-mini
+
+# base_url и api_key берутся из .env (OPENAI_BASE_URL, OPENAI_API_KEY)
+
+# --- Параметры генерации ---
+temperature: 0          # 0 = максимальная воспроизводимость
+max_tokens: 1024
+
+# --- Параллельность и надёжность (используется в §3) ---
+workers: 8              # одновременных запросов
+max_retries: 4          # повторов при ошибке/невалидном ответе
+timeout: 60             # секунд на запрос
+backoff_base: 2         # экспоненциальный backoff: backoff_base^попытка секунд
+rate_limit_rpm: 0       # лимит запросов/мин (0 = без лимита)
+preflight: true         # проверить связь одним запросом перед прогоном (быстрый фейл вместо зависания)
+
+# --- Структурированный вывод ---
+# json_schema = строгая JSON-схема (надёжно); json_object = JSON-mode (фолбэк для прокси без strict)
+structured_output: json_schema
+
+# --- Входные данные ---
+input:
+  file: data/input/calls.csv
+  sheet: 0
+  id_field: id                 # ключ для джойна; 'auto' = сгенерировать _row_id; список = составной ключ
+  input_fields: [dialogue_text] # какие колонки уходят в LLM
+  limit: 0                       # 0 = все строки; >0 = тест на первых N
+
+  # Маппинг "выходное поле -> колонка с эталоном" (для метрик §6). Можно оставить пустым.
+  ground_truth:
+    tonality: gt_tonality
+    client_satisfied: gt_client_satisfied
+    quality_score: gt_quality_score
+
+# --- Цены (опционально; USD за 1K токенов). Если 0 — считаем только токены, без стоимости. ---
+pricing:
+  input_per_1k: 0
+  output_per_1k: 0
+
+# --- Куда сохранять (§4) ---
+output:
+  dir: data/output
+  results_file: results.xlsx
+  checkpoint_file: checkpoint.jsonl
+  resume: true            # пропускать уже посчитанные id при перезапуске

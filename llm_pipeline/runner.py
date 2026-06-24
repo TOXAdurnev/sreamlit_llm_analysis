@@ -1,0 +1,303 @@
+"""§3-§4: параллельный прогон с ретраями, чекпойнтом и сборкой результатов.
+
+Ключевые гарантии:
+- 1 строка = 1 запрос; результат несёт свой _id, поэтому параллельность не путает порядок;
+- ретраи с экспоненциальным backoff, ошибки делятся на rate_limit / transient / fatal;
+- «валидный ответ» = проходит validate_against_schema, иначе повтор;
+- checkpoint (JSONL) пишется по мере готовности → прогон можно возобновить (resume).
+"""
+from __future__ import annotations
+
+import json
+import random
+import re
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+
+from tqdm.auto import tqdm
+
+from .client import LLMClient
+from .config import ModelConfig, PromptConfig, ColumnSpec
+from .prompt_builder import build_messages
+from .schema_builder import build_json_schema, validate_against_schema
+
+
+# ---------- ошибки и backoff ----------
+
+def classify_error(exc: Exception) -> str:
+    name = type(exc).__name__
+    if name == "RateLimitError":
+        return "rate_limit"
+    if name in {"BadRequestError", "AuthenticationError", "PermissionDeniedError", "NotFoundError"}:
+        return "fatal"
+    # APITimeoutError, APIConnectionError, InternalServerError, ParseError, прочее
+    return "transient"
+
+
+def sleep_backoff(attempt: int, base: float, kind: str = "transient"):
+    delay = base ** attempt
+    if kind == "rate_limit":
+        delay = max(delay, 5.0)
+    time.sleep(delay + random.uniform(0, 0.5))  # джиттер
+
+
+# ---------- ограничитель частоты ----------
+
+class RateLimiter:
+    """Не чаще rpm запросов в минуту (по интервалу между стартами)."""
+
+    def __init__(self, rpm: int):
+        self.min_interval = 60.0 / rpm if rpm and rpm > 0 else 0.0
+        self._lock = threading.Lock()
+        self._next = 0.0
+
+    def wait(self):
+        if self.min_interval <= 0:
+            return
+        with self._lock:
+            now = time.monotonic()
+            start = max(now, self._next)
+            self._next = start + self.min_interval
+        if start - now > 0:
+            time.sleep(start - now)
+
+
+# ---------- вызов с ретраями ----------
+
+def call_with_retry(client, messages, api_schema, validate_fn, *, model, temperature,
+                    max_tokens, max_retries, backoff_base, rate_limiter=None) -> dict:
+    last_err = None
+    for attempt in range(max_retries + 1):
+        try:
+            if rate_limiter:
+                rate_limiter.wait()
+            data, usage, raw = client.complete(messages, api_schema, model, temperature, max_tokens)
+            ok, errors, coerced = validate_fn(data)
+            if not ok:
+                last_err = "validation: " + "; ".join(errors)
+                sleep_backoff(attempt, backoff_base, "transient")
+                continue
+            return {"ok": True, "data": coerced, "usage": usage, "raw": raw,
+                    "retries": attempt, "error": None}
+        except Exception as exc:  # noqa: BLE001
+            kind = classify_error(exc)
+            last_err = f"{kind}: {exc}"
+            if kind == "fatal":
+                break
+            sleep_backoff(attempt, backoff_base, kind)
+    return {"ok": False, "data": None,
+            "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+            "raw": None, "retries": max_retries, "error": last_err}
+
+
+# ---------- параллельная карта ----------
+
+def _result_status(rec):
+    """Достаёт (status, error) из записи строки или судьи — для счётчиков в баре."""
+    if isinstance(rec, dict):
+        if "_status" in rec:
+            return rec["_status"], rec.get("_error")
+        if "judge_status" in rec:
+            return rec["judge_status"], rec.get("judge_error")
+    return None, None
+
+
+def parallel_map(items, fn, workers: int, desc: str = "") -> list:
+    results = [None] * len(items)
+    if not items:
+        return results
+
+    counts = {"ok": 0, "err": 0}
+    last_err = {"msg": ""}
+
+    def _postfix(rec):
+        status, error = _result_status(rec)
+        if status is not None:
+            counts["ok" if status == "ok" else "err"] += 1
+            if status != "ok" and error:
+                last_err["msg"] = str(error)[:50]
+        post = {"ok": counts["ok"], "err": counts["err"]}
+        if last_err["msg"]:
+            post["last"] = last_err["msg"]
+        return post
+
+    pbar = tqdm(total=len(items), desc=desc)
+    try:
+        if workers <= 1:
+            for i, it in enumerate(items):
+                results[i] = fn(it)
+                pbar.set_postfix(_postfix(results[i]), refresh=False)
+                pbar.update(1)
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as ex:
+                fut_to_idx = {ex.submit(fn, it): i for i, it in enumerate(items)}
+                for fut in as_completed(fut_to_idx):
+                    results[fut_to_idx[fut]] = fut.result()
+                    pbar.set_postfix(_postfix(results[fut_to_idx[fut]]), refresh=False)
+                    pbar.update(1)
+    finally:
+        pbar.close()
+    return results
+
+
+# ---------- regex-столбцы (детерминированные) ----------
+
+def compute_regex_columns(regex_columns: list[ColumnSpec], row: dict) -> dict:
+    out = {}
+    for c in regex_columns:
+        if c.inputs:
+            text = "\n".join(str(row.get(f, "")) for f in c.inputs)
+        else:
+            text = "\n".join(str(v) for v in row.values())
+        count = len(re.findall(c.pattern, text)) if c.pattern else 0
+        count = count or 1  # нет меток → считаем как минимум один диалог
+        if c.range:
+            count = max(int(c.range[0]), min(count, int(c.range[1])))
+        out[c.name] = count
+    return out
+
+
+# ---------- оркестратор ----------
+
+class PipelineRunner:
+    def __init__(self, model_cfg: ModelConfig, prompt_cfg: PromptConfig):
+        self.mc = model_cfg
+        self.pc = prompt_cfg
+        self.client = LLMClient(
+            provider=model_cfg.provider, api_key=model_cfg.api_key,
+            base_url=model_cfg.base_url, timeout=model_cfg.timeout,
+            structured_output=model_cfg.structured_output,
+        )
+        self.api_schema = build_json_schema(prompt_cfg.columns, wire=True)   # на API (без границ)
+        self.val_schema = build_json_schema(prompt_cfg.columns, wire=False)  # для проверки (с границами)
+        # mock-генератору отдаём схему с границами, чтобы значения проходили валидацию
+        self._client_schema = self.val_schema if model_cfg.provider == "mock" else self.api_schema
+        self.rate_limiter = RateLimiter(model_cfg.rate_limit_rpm)
+        self._ckpt_lock = threading.Lock()
+        self._ckpt_path = Path(model_cfg.output.dir) / model_cfg.output.checkpoint_file
+
+    # ----- чекпойнт -----
+    def _load_done_ids(self) -> set:
+        done = set()
+        if self.mc.output.resume and self._ckpt_path.exists():
+            for rec in self._iter_ckpt():
+                if rec.get("_status") == "ok":
+                    done.add(str(rec.get("_id")))
+        return done
+
+    def _iter_ckpt(self):
+        with open(self._ckpt_path, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    yield json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+
+    def _append_ckpt(self, rec: dict):
+        with self._ckpt_lock:
+            with open(self._ckpt_path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+    # ----- обработка строки -----
+    def _process_row(self, item) -> dict:
+        rid, row = item
+        t0 = time.monotonic()
+        rec = {"_id": rid}
+        rec.update(compute_regex_columns(self.pc.regex_columns, row))
+
+        llm_cols = self.pc.llm_columns
+        if llm_cols:
+            messages = build_messages(
+                self.pc.header, llm_cols, row, self.mc.input.input_fields,
+                json_object_mode=self.client.json_object_mode,
+            )
+            res = call_with_retry(
+                self.client, messages, self._client_schema,
+                validate_fn=lambda d: validate_against_schema(self.val_schema, d),
+                model=self.mc.model, temperature=self.mc.temperature,
+                max_tokens=self.mc.max_tokens, max_retries=self.mc.max_retries,
+                backoff_base=self.mc.backoff_base, rate_limiter=self.rate_limiter,
+            )
+        else:
+            res = {"ok": True, "data": {}, "raw": None, "retries": 0, "error": None,
+                   "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}}
+
+        rec.update(res["data"] or {})
+        u = res["usage"]
+        cost = (u["prompt_tokens"] / 1000 * self.mc.pricing.input_per_1k
+                + u["completion_tokens"] / 1000 * self.mc.pricing.output_per_1k)
+        rec.update({
+            "_status": "ok" if res["ok"] else "error",
+            "_error": res["error"],
+            "_retries": res["retries"],
+            "_prompt_tokens": u["prompt_tokens"],
+            "_completion_tokens": u["completion_tokens"],
+            "_total_tokens": u["total_tokens"],
+            "_cost": round(cost, 6),
+            "_latency_s": round(time.monotonic() - t0, 3),
+        })
+        self._append_ckpt(rec)
+        return rec
+
+    # ----- префлайт -----
+    def _preflight(self):
+        """Один минимальный запрос перед прогоном: при проблеме связи/ключа/модели
+        падаем понятной ошибкой за секунды, а не висим минутами на ретраях."""
+        if self.mc.provider != "openai" or not self.mc.preflight:
+            return
+        from openai import OpenAI
+        test = OpenAI(api_key=self.mc.api_key, base_url=self.mc.base_url,
+                      timeout=min(self.mc.timeout, 15), max_retries=0)
+        try:
+            test.chat.completions.create(
+                model=self.mc.model,
+                messages=[{"role": "user", "content": "ping"}],
+                max_tokens=5,
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError(
+                "Префлайт-проверка связи не прошла — прогон остановлен, чтобы не висеть.\n"
+                f"  причина : {type(exc).__name__}: {exc}\n"
+                f"  base_url: {self.mc.base_url or 'дефолт api.openai.com'}\n"
+                f"  model   : {self.mc.model}\n"
+                "  Проверь .env (OPENAI_BASE_URL / OPENAI_API_KEY) и имя модели. "
+                "Детали: python scripts/check_api.py"
+            ) from exc
+
+    def _report_errors(self, df):
+        if "_status" not in df.columns:
+            return
+        errs = df[df["_status"] != "ok"]
+        if len(errs) == 0:
+            return
+        print(f"\n[!] Ошибок: {len(errs)}/{len(df)}. Частые причины:")
+        top = errs["_error"].fillna("?").astype(str).str.slice(0, 90).value_counts().head(5)
+        for msg, cnt in top.items():
+            print(f"    {cnt}x  {msg}")
+
+    # ----- запуск -----
+    def run(self, df):
+        done = self._load_done_ids()
+        items = [(str(r["_id"]), r.to_dict()) for _, r in df.iterrows()
+                 if str(r["_id"]) not in done]
+        if done:
+            print(f"[resume] пропущено уже посчитанных: {len(done)}")
+        if items:
+            self._preflight()
+            parallel_map(items, self._process_row, self.mc.workers, desc="LLM-анализ")
+        result = self._collect()
+        self._report_errors(result)
+        return result
+
+    def _collect(self):
+        import pandas as pd
+        rows = {}
+        if self._ckpt_path.exists():
+            for rec in self._iter_ckpt():
+                rows[str(rec.get("_id"))] = rec  # последняя запись по id побеждает
+        return pd.DataFrame(list(rows.values()))

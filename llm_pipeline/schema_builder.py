@@ -1,0 +1,94 @@
+"""Сборка JSON Schema из столбцов и валидация ответов LLM (§2, §3).
+
+Важно: на API уходит "wire"-схема без числовых границ (minimum/maximum),
+т.к. не все OpenAI-совместимые эндпоинты в strict-режиме их поддерживают.
+Границы и enum проверяем локально (validate_against_schema) — это и есть
+проверка «валидности ответа», по которой запускается ретрай.
+"""
+from __future__ import annotations
+
+from typing import Any
+
+from .config import ColumnSpec
+
+
+def field_schema(col: ColumnSpec, wire: bool = False) -> dict:
+    desc = col.prompt or col.name
+    if col.type == "text":
+        return {"type": "string", "description": desc}
+    if col.type == "category":
+        return {"type": "string", "enum": list(col.options or []), "description": desc}
+    if col.type == "bool":
+        return {"type": "boolean", "description": desc}
+    if col.type == "number":
+        s: dict[str, Any] = {"type": "integer" if col.is_integer else "number", "description": desc}
+        if col.range and not wire:
+            lo, hi = col.range
+            s["minimum"] = int(lo) if col.is_integer else lo
+            s["maximum"] = int(hi) if col.is_integer else hi
+        return s
+    raise ValueError(f"неизвестный тип столбца: {col.type}")
+
+
+def build_json_schema(columns: list[ColumnSpec], name: str = "analysis", wire: bool = False) -> dict:
+    """Схема только по LLM-столбцам (regex считается отдельно)."""
+    props, required = {}, []
+    for c in columns:
+        if c.source != "llm":
+            continue
+        props[c.name] = field_schema(c, wire=wire)
+        required.append(c.name)
+    return {
+        "type": "object",
+        "properties": props,
+        "required": required,
+        "additionalProperties": False,
+    }
+
+
+def _coerce(spec: dict, value: Any):
+    """Мягкое приведение типа (на случай json_object-фолбэка, где модель вернёт строку)."""
+    t = spec.get("type")
+    try:
+        if t == "integer":
+            return int(round(float(value)))
+        if t == "number":
+            return float(value)
+        if t == "boolean":
+            if isinstance(value, bool):
+                return value
+            return str(value).strip().lower() in {"true", "1", "да", "yes"}
+        if t == "string":
+            return str(value)
+    except (ValueError, TypeError):
+        return value
+    return value
+
+
+def validate_against_schema(schema: dict, data: dict) -> tuple[bool, list[str], dict]:
+    """Проверяет data по полной схеме (с границами), мягко коэрсит типы.
+
+    Возвращает (ok, errors, coerced).
+    """
+    errors: list[str] = []
+    coerced: dict[str, Any] = {}
+    props = schema.get("properties", {})
+
+    for key in schema.get("required", []):
+        if key not in data or data[key] is None:
+            errors.append(f"нет поля '{key}'")
+
+    for key, spec in props.items():
+        if key not in data or data[key] is None:
+            continue
+        val = _coerce(spec, data[key])
+        if "enum" in spec and val not in spec["enum"]:
+            errors.append(f"'{key}'={val!r} не из {spec['enum']}")
+        if spec.get("type") in {"integer", "number"} and isinstance(val, (int, float)):
+            if "minimum" in spec and val < spec["minimum"]:
+                errors.append(f"'{key}'={val} < min {spec['minimum']}")
+            if "maximum" in spec and val > spec["maximum"]:
+                errors.append(f"'{key}'={val} > max {spec['maximum']}")
+        coerced[key] = val
+
+    return (len(errors) == 0, errors, coerced)
