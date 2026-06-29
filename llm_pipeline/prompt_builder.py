@@ -1,6 +1,8 @@
 """Сборка сообщений для LLM из шапки, столбцов и данных строки (§2, §3)."""
 from __future__ import annotations
 
+import json
+
 from .config import ColumnSpec
 
 
@@ -25,14 +27,24 @@ def _hint(col: ColumnSpec) -> str:
     return ""
 
 
+def _examples_block(examples, used_fields) -> str:
+    blocks = ["\nПримеры правильного разбора:"]
+    for i, ex in enumerate(examples, 1):
+        ex_in = render_inputs(ex.inputs, used_fields)
+        ex_out = json.dumps(ex.outputs, ensure_ascii=False)
+        blocks.append(f"--- Пример {i} ---\nВход:\n{ex_in}\nОтвет: {ex_out}")
+    return "\n".join(blocks)
+
+
 def build_messages(
     header: str,
     llm_columns: list[ColumnSpec],
     row: dict,
     global_inputs: list[str],
+    examples=None,
     json_object_mode: bool = False,
 ) -> list[dict]:
-    """Шапка + перечень полей → messages для chat.completions."""
+    """Шапка + перечень полей (+ few-shot примеры) → messages для chat.completions."""
     # объединяем глобальные input_fields и per-column inputs
     used = list(global_inputs)
     for c in llm_columns:
@@ -46,6 +58,10 @@ def build_messages(
     for i, c in enumerate(llm_columns, 1):
         based = f" [на основе: {', '.join(c.inputs)}]" if c.inputs else ""
         parts.append(f"{i}. {c.name}{_hint(c)}{based}: {c.prompt}")
+
+    if examples:
+        parts.append(_examples_block(examples, used))
+        parts.append("\nТеперь разбери обращение из системного сообщения.")
 
     if json_object_mode:
         keys = ", ".join(c.name for c in llm_columns)

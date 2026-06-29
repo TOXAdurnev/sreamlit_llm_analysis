@@ -39,6 +39,8 @@ class ModelConfig(BaseModel):
     model: str = "gpt-4o-mini"
     temperature: float = 0.0
     max_tokens: int = 1024
+    n_samples: int = 1                # >1 = self-consistency: N сэмплов на строку + голосование
+    sample_temperature: float = 0.7   # температура сэмплов при n_samples>1 (нужен разброс)
     workers: int = 8
     max_retries: int = 4
     timeout: float = 60.0
@@ -103,9 +105,15 @@ class ColumnSpec(BaseModel):
         return all(float(x).is_integer() for x in self.range)
 
 
+class FewShotExample(BaseModel):
+    inputs: dict[str, str] = Field(default_factory=dict)   # значения входных полей
+    outputs: dict = Field(default_factory=dict)            # ожидаемые значения выходных полей
+
+
 class PromptConfig(BaseModel):
     header: str
     columns: list[ColumnSpec]
+    examples: list[FewShotExample] = Field(default_factory=list)
 
     @property
     def llm_columns(self) -> list[ColumnSpec]:
@@ -130,9 +138,14 @@ class JudgeConfig(BaseModel):
     model: str = "gpt-4o"
     temperature: float = 0.0
     max_tokens: int = 1024
+    comments: bool = True   # писать текстовые обоснования; False = быстрый режим (только баллы)
     criteria: list[Criterion] = Field(default_factory=list)
     verdict_prompt: str = "Дай общий вердикт."
     verdict_options: list[str] = Field(default_factory=lambda: ["хорошо", "сомнительно", "плохо"])
+    # как выносить вердикт: model (суждение модели) | from_scores (детерминированно из баллов criteria)
+    verdict_mode: Literal["model", "from_scores"] = "model"
+    verdict_agg: Literal["mean", "min"] = "mean"          # как сворачивать баллы criteria
+    verdict_thresholds: list[float] | None = None          # убыв. пороги длиной len(options)-1
 
 
 # ============================================================
@@ -144,22 +157,36 @@ def _load_yaml(path: str | Path) -> dict:
         return yaml.safe_load(f)
 
 
-def load_model_config(path="configs/model.yaml") -> ModelConfig:
+def load_model_config(path="configs/default/model.yaml") -> ModelConfig:
     return ModelConfig(**_load_yaml(path)).resolve_env()
 
 
-def load_prompt_config(path="configs/prompt.yaml") -> PromptConfig:
+def load_prompt_config(path="configs/default/prompt.yaml") -> PromptConfig:
     return PromptConfig(**_load_yaml(path))
 
 
-def load_judge_config(path="configs/judge.yaml") -> JudgeConfig:
+def load_judge_config(path="configs/default/judge.yaml") -> JudgeConfig:
     return JudgeConfig(**_load_yaml(path))
 
 
-def load_configs(configs_dir="configs"):
+def load_configs(configs_dir="configs/default"):
     d = Path(configs_dir)
     return (
         load_model_config(d / "model.yaml"),
         load_prompt_config(d / "prompt.yaml"),
         load_judge_config(d / "judge.yaml"),
     )
+
+
+def load_profile(name="default", configs_base="configs", output_base="data/output"):
+    """Загрузить профиль configs/<name>/ и направить выход в data/output/<name>/.
+
+    Профиль = полный набор model.yaml/prompt.yaml/judge.yaml. Для нового —
+    скопируй папку: configs/default → configs/<name> и поменяй промпты.
+    """
+    cdir = Path(configs_base) / name
+    if not cdir.exists():
+        raise FileNotFoundError(f"профиль '{name}' не найден: нет папки {cdir}")
+    mc, pc, jc = load_configs(cdir)
+    mc.output.dir = str(Path(output_base) / name)  # выход с namespace по профилю
+    return mc, pc, jc

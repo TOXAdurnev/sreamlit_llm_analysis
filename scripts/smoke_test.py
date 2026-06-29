@@ -18,7 +18,7 @@ from llm_pipeline import io_utils, metrics
 
 
 def main():
-    model_cfg, prompt_cfg, judge_cfg = lp.load_configs("configs")
+    model_cfg, prompt_cfg, judge_cfg = lp.load_profile("default")
 
     # форсим mock и отдельные временные файлы
     model_cfg.provider = "mock"

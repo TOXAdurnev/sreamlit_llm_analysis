@@ -15,14 +15,40 @@ def build_judge_schema(jc: JudgeConfig, wire: bool = False) -> dict:
         if not wire:
             score["minimum"], score["maximum"] = 1, 5
         props[f"{c.name}_score"] = score
-        props[f"{c.name}_comment"] = {"type": "string", "description": "обоснование оценки"}
-        required += [f"{c.name}_score", f"{c.name}_comment"]
-    props["overall_verdict"] = {"type": "string", "enum": list(jc.verdict_options),
-                                "description": jc.verdict_prompt}
-    props["overall_comment"] = {"type": "string", "description": "итоговое обоснование"}
-    required += ["overall_verdict", "overall_comment"]
+        required.append(f"{c.name}_score")
+        if jc.comments:  # обоснования — только если включены (без них судья быстрее)
+            props[f"{c.name}_comment"] = {"type": "string", "description": "обоснование оценки"}
+            required.append(f"{c.name}_comment")
+    # поле вердикта спрашиваем у модели только в режиме model;
+    # в from_scores вердикт считаем сами из баллов (см. map_verdict)
+    if jc.verdict_mode == "model":
+        props["overall_verdict"] = {"type": "string", "enum": list(jc.verdict_options),
+                                    "description": jc.verdict_prompt}
+        required.append("overall_verdict")
+    if jc.comments:
+        props["overall_comment"] = {"type": "string", "description": "итоговое обоснование"}
+        required.append("overall_comment")
     return {"type": "object", "properties": props, "required": required,
             "additionalProperties": False}
+
+
+def _auto_thresholds(n: int, lo: float = 1.0, hi: float = 5.0) -> list[float]:
+    """n опций (лучшая→худшая) → n-1 убывающих порогов, равномерно по шкале [lo, hi]."""
+    step = (hi - lo) / n
+    return [hi - step * (i + 1) for i in range(n - 1)]
+
+
+def map_verdict(scores: list[float], jc: JudgeConfig) -> str:
+    """Детерминированный вердикт из баллов criteria (verdict_mode=from_scores)."""
+    opts = list(jc.verdict_options)
+    if not scores:
+        return opts[-1]
+    agg = min(scores) if jc.verdict_agg == "min" else sum(scores) / len(scores)
+    thresholds = jc.verdict_thresholds or _auto_thresholds(len(opts))
+    for opt, t in zip(opts, thresholds):
+        if agg >= t:
+            return opt
+    return opts[-1]
 
 
 _SYSTEM = (
@@ -82,7 +108,12 @@ class Judge:
         rec = {"_id": rid, "judge_status": "ok" if res["ok"] else "error",
                "judge_error": res["error"]}
         if res["ok"]:
-            rec.update({f"judge_{k}": v for k, v in res["data"].items()})
+            data = res["data"]
+            rec.update({f"judge_{k}": v for k, v in data.items()})
+            if self.jc.verdict_mode == "from_scores":
+                scores = [data[f"{c.name}_score"] for c in self.jc.criteria
+                          if f"{c.name}_score" in data]
+                rec["judge_overall_verdict"] = map_verdict(scores, self.jc)
         return rec
 
     def run(self, input_df, results_df):

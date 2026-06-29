@@ -19,7 +19,8 @@ def evaluate_field(col: ColumnSpec, y_pred: pd.Series, y_true: pd.Series) -> dic
     mask = y_true.notna() & y_pred.notna()
     yt, yp = y_true[mask], y_pred[mask]
     n = int(mask.sum())
-    base = {"field": col.name, "type": col.type, "n": n}
+    # n = по скольким строкам посчитана метрика (есть и эталон, и предсказание); of = всего строк
+    base = {"field": col.name, "type": col.type, "n": n, "of": int(len(y_true))}
     if n == 0:
         return {**base, "note": "нет пар предсказание/эталон"}
 
@@ -77,6 +78,7 @@ def cost_summary(merged: pd.DataFrame) -> dict:
     n = len(merged)
     ok = int((_series(merged, "_status") == "ok").sum())
     lat = pd.to_numeric(_series(merged, "_latency_s"), errors="coerce")
+    conf = pd.to_numeric(_series(merged, "_confidence"), errors="coerce")
     return {
         "rows": n, "ok": ok, "errors": n - ok,
         "prompt_tokens": int(s("_prompt_tokens")),
@@ -85,6 +87,7 @@ def cost_summary(merged: pd.DataFrame) -> dict:
         "cost_usd": round(s("_cost"), 4),
         "total_retries": int(s("_retries")),
         "avg_latency_s": round(float(lat.mean()) if lat.notna().any() else 0.0, 3),
+        "avg_confidence": round(float(conf.mean()), 3) if conf.notna().any() else None,
     }
 
 
@@ -107,7 +110,7 @@ def plot_confusion(merged, pred_col, gt_col, ax=None):
     cm = confusion(merged, pred_col, gt_col)
     if ax is None:
         _, ax = plt.subplots(figsize=(4 + 0.4 * len(cm), 3 + 0.4 * len(cm)))
-    im = ax.imshow(cm.values, cmap="Blues")
+    ax.imshow(cm.values, cmap="Blues")
     ax.set_xticks(range(len(cm.columns)), cm.columns, rotation=45, ha="right")
     ax.set_yticks(range(len(cm.index)), cm.index)
     for i in range(cm.shape[0]):

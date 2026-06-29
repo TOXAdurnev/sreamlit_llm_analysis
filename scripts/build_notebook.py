@@ -48,7 +48,12 @@ import matplotlib.pyplot as plt
 import llm_pipeline as lp
 from llm_pipeline import metrics, io_utils
 
-model_cfg, prompt_cfg, judge_cfg = lp.load_configs("configs")
+# ── ПРОФИЛЬ конфигов: configs/<PROFILE>/ → выход в data/output/<PROFILE>/ ──
+# Для другой задачи: скопируй configs/default в configs/<имя>, поменяй промпты, укажи имя здесь.
+PROFILE = "default"
+model_cfg, prompt_cfg, judge_cfg = lp.load_profile(PROFILE)
+
+print("профиль  :", PROFILE, "→ выход:", model_cfg.output.dir)
 print("provider :", model_cfg.provider, "| model:", model_cfg.model)
 print("base_url :", model_cfg.base_url)
 print("workers  :", model_cfg.workers, "| retries:", model_cfg.max_retries,
@@ -85,13 +90,14 @@ print("JSON-схема на API:")
 print(json.dumps(schema, ensure_ascii=False, indent=2))
 """),
     code("""
-# Пример промпта для первой строки
+# Пример промпта для первой строки (с few-shot примерами, если заданы)
+print("few-shot примеров:", len(prompt_cfg.examples), "| n_samples:", model_cfg.n_samples)
 row0 = input_df.iloc[0].to_dict()
 msgs = lp.build_messages(prompt_cfg.header, prompt_cfg.llm_columns, row0,
-                         model_cfg.input.input_fields,
+                         model_cfg.input.input_fields, examples=prompt_cfg.examples,
                          json_object_mode=model_cfg.structured_output == "json_object")
-print("SYSTEM:\\n", msgs[0]["content"][:900], "\\n", "-" * 60)
-print("USER:\\n", msgs[1]["content"])
+print("SYSTEM:\\n", msgs[0]["content"][:700], "\\n", "-" * 60)
+print("USER:\\n", msgs[1]["content"][:1500])
 """),
 
     md("""## §3. Запуск
@@ -124,14 +130,21 @@ judge_df.head(3)
 
     md("""## §6. Оценка метрик
 Сравнение с эталоном (`ground_truth`) по типу поля: accuracy/F1 и confusion для категорий, MAE/корреляция
-для чисел, fuzzy для текста. Плюс агрегаты судьи и сводка по токенам/стоимости."""),
+для чисел, fuzzy для текста. Плюс агрегаты судьи и сводка по токенам/стоимости.
+
+**Метрики по эталону не зависят от судьи** — эту секцию можно запустить сразу после §4, до §5.
+Запустишь судью (§5) позже — просто перезапусти §6, добавятся его агрегаты."""),
     code("""
-# финальный merged уже с судьёй — пересохраняем
+# метрики по эталону НЕ зависят от судьи — если §5 ещё не выполнялась, судья не учитывается
+judge_df = judge_df if "judge_df" in globals() else None
 merged = io_utils.build_merged(input_df, results_df, judge_df)
 io_utils.save_results(merged, model_cfg.output)
 
-print("МЕТРИКИ ПО ЭТАЛОНУ:")
-display(metrics.evaluate(merged, prompt_cfg, model_cfg))
+mt = metrics.evaluate(merged, prompt_cfg, model_cfg)
+print("МЕТРИКИ ПО ЭТАЛОНУ (n = по скольким строкам, of = всего):")
+display(mt)
+for _, r in mt.iterrows():
+    print(f"  {r['field']}: посчитано по {r['n']} из {r['of']} строк ({r['of'] - r['n']} без эталона)")
 """),
     code("""
 # Confusion matrix для категориальных полей с эталоном
@@ -147,9 +160,31 @@ display(pd.Series(metrics.cost_summary(merged)))
 
 print("\\nСУДЬЯ:")
 js = metrics.judge_summary(judge_df)
-display(pd.Series(js, dtype=object) if js else "нет данных судьи")
-if len(judge_df):
+display(pd.Series(js, dtype=object) if js else "судья не запускался (§5) — метрики выше от него не зависят")
+if judge_df is not None and len(judge_df):
     metrics.plot_score_hist(judge_df); plt.tight_layout(); plt.show()
+"""),
+    code("""
+# Строки с самой низкой уверенностью (self-consistency, n_samples>1) — кандидаты на ручную проверку
+if model_cfg.n_samples > 1 and "_confidence" in merged.columns:
+    low = merged.sort_values("_confidence").head(10)
+    cols = ["_id", "_confidence"] + [c.name for c in prompt_cfg.columns if c.source == "llm"]
+    display(low[[c for c in cols if c in low.columns]])
+else:
+    print("self-consistency выключен (n_samples=1) — confidence неинформативен")
+"""),
+
+    md("""## §7. Журнал прогонов и сравнение
+Сохраняем прогон (снимок конфига + метрики) в `runs/` и сравниваем версии между собой —
+видно, как правки промпта / модель / n_samples влияют на качество и стоимость."""),
+    code("""
+from llm_pipeline import tracking
+run_id, rec = tracking.log_run(model_cfg, prompt_cfg, judge_cfg, merged, judge_df,
+                               notes=f"профиль {PROFILE}")
+print("записан прогон:", run_id, "| профиль:", PROFILE)
+
+# сравнение всех прогонов (одна строка = один прогон)
+tracking.compare_runs()
 """),
 ]
 

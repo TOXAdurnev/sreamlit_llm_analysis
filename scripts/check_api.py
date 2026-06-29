@@ -19,7 +19,7 @@ load_dotenv()
 
 import llm_pipeline as lp
 
-mc = lp.load_model_config("configs/model.yaml")
+mc = lp.load_model_config("configs/default/model.yaml")
 key = os.getenv("OPENAI_API_KEY")
 
 print("provider :", mc.provider)

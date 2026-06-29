@@ -1,4 +1,5 @@
 .env
+.claude/settings.local.json
 .venv/
 __pycache__/
 *.pyc
@@ -7,3 +8,6 @@ __pycache__/
 # Результаты прогона (но папку оставляем)
 data/output/*
 !data/output/.gitkeep
+
+# Журнал прогонов (eval-платформа) — снимки конфигов + метрики
+runs/

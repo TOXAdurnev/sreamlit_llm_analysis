@@ -18,6 +18,7 @@ from pathlib import Path
 
 from tqdm.auto import tqdm
 
+from .aggregate import aggregate_samples
 from .client import LLMClient
 from .config import ModelConfig, PromptConfig, ColumnSpec
 from .prompt_builder import build_messages
@@ -177,6 +178,7 @@ class PipelineRunner:
         self.rate_limiter = RateLimiter(model_cfg.rate_limit_rpm)
         self._ckpt_lock = threading.Lock()
         self._ckpt_path = Path(model_cfg.output.dir) / model_cfg.output.checkpoint_file
+        self._ckpt_path.parent.mkdir(parents=True, exist_ok=True)  # папка выхода профиля
 
     # ----- чекпойнт -----
     def _load_done_ids(self) -> set:
@@ -211,33 +213,61 @@ class PipelineRunner:
         rec.update(compute_regex_columns(self.pc.regex_columns, row))
 
         llm_cols = self.pc.llm_columns
+        n = max(1, self.mc.n_samples)
+        usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+        retries_total, error, confidence, n_ok = 0, None, 1.0, 0
+        status = "ok"
+
         if llm_cols:
             messages = build_messages(
                 self.pc.header, llm_cols, row, self.mc.input.input_fields,
+                examples=self.pc.examples,
                 json_object_mode=self.client.json_object_mode,
             )
-            res = call_with_retry(
-                self.client, messages, self._client_schema,
-                validate_fn=lambda d: validate_against_schema(self.val_schema, d),
-                model=self.mc.model, temperature=self.mc.temperature,
-                max_tokens=self.mc.max_tokens, max_retries=self.mc.max_retries,
-                backoff_base=self.mc.backoff_base, rate_limiter=self.rate_limiter,
-            )
-        else:
-            res = {"ok": True, "data": {}, "raw": None, "retries": 0, "error": None,
-                   "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}}
+            temp = self.mc.temperature if n == 1 else self.mc.sample_temperature
+            samples = []
+            for _ in range(n):
+                res = call_with_retry(
+                    self.client, messages, self._client_schema,
+                    validate_fn=lambda d: validate_against_schema(self.val_schema, d),
+                    model=self.mc.model, temperature=temp,
+                    max_tokens=self.mc.max_tokens, max_retries=self.mc.max_retries,
+                    backoff_base=self.mc.backoff_base, rate_limiter=self.rate_limiter,
+                )
+                retries_total += res["retries"]
+                for k in usage:
+                    usage[k] += res["usage"].get(k, 0)
+                if res["ok"]:
+                    samples.append(res["data"])
+                else:
+                    error = res["error"]
 
-        rec.update(res["data"] or {})
-        u = res["usage"]
-        cost = (u["prompt_tokens"] / 1000 * self.mc.pricing.input_per_1k
-                + u["completion_tokens"] / 1000 * self.mc.pricing.output_per_1k)
+            n_ok = len(samples)
+            if samples:
+                if n == 1:
+                    rec.update(samples[0])
+                else:
+                    agg, conf = aggregate_samples(llm_cols, samples)
+                    rec.update(agg)
+                    if conf:
+                        confidence = round(sum(conf.values()) / len(conf), 3)
+                    for field, c in conf.items():
+                        rec[f"{field}_conf"] = c
+                error = None
+            else:
+                status = "error"
+
+        cost = (usage["prompt_tokens"] / 1000 * self.mc.pricing.input_per_1k
+                + usage["completion_tokens"] / 1000 * self.mc.pricing.output_per_1k)
         rec.update({
-            "_status": "ok" if res["ok"] else "error",
-            "_error": res["error"],
-            "_retries": res["retries"],
-            "_prompt_tokens": u["prompt_tokens"],
-            "_completion_tokens": u["completion_tokens"],
-            "_total_tokens": u["total_tokens"],
+            "_status": status,
+            "_error": error,
+            "_retries": retries_total,
+            "_samples": n_ok,
+            "_confidence": confidence,
+            "_prompt_tokens": usage["prompt_tokens"],
+            "_completion_tokens": usage["completion_tokens"],
+            "_total_tokens": usage["total_tokens"],
             "_cost": round(cost, 6),
             "_latency_s": round(time.monotonic() - t0, 3),
         })
