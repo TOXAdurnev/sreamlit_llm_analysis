@@ -3,7 +3,7 @@
 Заменяет инлайн-судью на 1М строк: берём случайный сэмпл из результата и прогоняем судью
 (и метрики по эталону, если он есть) только на нём.
 
-Пример:  .venv\\Scripts\\python.exe scripts\\sample_quality.py --profile segmentation --n 1000
+Пример:  .venv\\Scripts\\python.exe scripts\\sample_quality.py --profile default --n 1000
 """
 from __future__ import annotations
 
@@ -37,7 +37,7 @@ def _sampled(out_path: str, n: int) -> pd.DataFrame:
 
 def main():
     ap = argparse.ArgumentParser(description="Судья + метрики на выборке результата")
-    ap.add_argument("--profile", default="segmentation")
+    ap.add_argument("--profile", default="default")
     ap.add_argument("--n", type=int, default=1000, help="размер выборки")
     args = ap.parse_args()
 

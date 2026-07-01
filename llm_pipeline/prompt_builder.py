@@ -19,8 +19,8 @@ def render_inputs(row: dict, fields: list[str]) -> str:
 
 def _hint(col: ColumnSpec) -> str:
     if col.type == "category" and col.options:
-        if len(col.options) > 20:  # большой справочник — не дублируем в текст, его несёт схема
-            return f" (одно значение из справочника, {len(col.options)} вариантов)"
+        if len(col.options) > 20:  # большой список — не дублируем в текст, его несёт схема
+            return f" (одно значение из списка допустимых, {len(col.options)} вариантов)"
         return f" (одно из: {', '.join(col.options)})"
     if col.type == "bool":
         return " (true/false)"

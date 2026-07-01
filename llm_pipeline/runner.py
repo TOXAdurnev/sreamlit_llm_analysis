@@ -209,6 +209,30 @@ class PipelineRunner:
             with open(self._ckpt_path, "a", encoding="utf-8") as f:
                 f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
+    # ----- общие помощники записи строки -----
+    def _cost(self, usage: dict) -> float:
+        """Стоимость запроса по прайсингу (0 = не считаем)."""
+        return (usage.get("prompt_tokens", 0) / 1000 * self.mc.pricing.input_per_1k
+                + usage.get("completion_tokens", 0) / 1000 * self.mc.pricing.output_per_1k)
+
+    @staticmethod
+    def _meta(*, status, error, retries, samples, confidence, usage, cost, latency,
+              pack_size=1) -> dict:
+        """Единый набор мета-полей строки — один источник правды (ср. io_utils.output_columns)."""
+        return {
+            "_status": status,
+            "_error": error,
+            "_retries": retries,
+            "_samples": samples,
+            "_confidence": confidence,
+            "_pack_size": pack_size,
+            "_prompt_tokens": usage["prompt_tokens"],
+            "_completion_tokens": usage["completion_tokens"],
+            "_total_tokens": usage["total_tokens"],
+            "_cost": round(cost, 6),
+            "_latency_s": latency,
+        }
+
     # ----- обработка строки -----
     def _process_row(self, item) -> dict:
         rid, row = item
@@ -261,26 +285,21 @@ class PipelineRunner:
             else:
                 status = "error"
 
-        cost = (usage["prompt_tokens"] / 1000 * self.mc.pricing.input_per_1k
-                + usage["completion_tokens"] / 1000 * self.mc.pricing.output_per_1k)
-        rec.update({
-            "_status": status,
-            "_error": error,
-            "_retries": retries_total,
-            "_samples": n_ok,
-            "_confidence": confidence,
-            "_prompt_tokens": usage["prompt_tokens"],
-            "_completion_tokens": usage["completion_tokens"],
-            "_total_tokens": usage["total_tokens"],
-            "_cost": round(cost, 6),
-            "_latency_s": round(time.monotonic() - t0, 3),
-        })
+        rec.update(self._meta(
+            status=status, error=error, retries=retries_total, samples=n_ok,
+            confidence=confidence, usage=usage, cost=self._cost(usage),
+            latency=round(time.monotonic() - t0, 3),
+        ))
         self._append_ckpt(rec)
         return rec
 
     # ----- обработка пакета (N строк в одном запросе) -----
     def _process_pack(self, pack) -> list:
-        """pack: [(id, row), ...]. Один запрос на N строк; при рассинхроне — фолбэк построчно."""
+        """pack: [(id, row), ...]. Один запрос на N строк; при рассинхроне — фолбэк построчно.
+
+        Учёт usage/стоимости на пакет делим поровну по строкам (//n, cost/n, общий latency) —
+        осознанная аппроксимация: точных пер-строчных токенов у пакетного ответа нет.
+        """
         n = len(pack)
         llm_cols = self.pc.llm_columns
         if not llm_cols or n == 1:
@@ -305,22 +324,18 @@ class PipelineRunner:
         mapping = res["data"]  # {row_id: {поля}}
         u = res["usage"]
         pack_lat = round(time.monotonic() - t0, 3)
-        cost = (u["prompt_tokens"] / 1000 * self.mc.pricing.input_per_1k
-                + u["completion_tokens"] / 1000 * self.mc.pricing.output_per_1k)
+        row_cost = self._cost(u) / n
+        row_usage = {k: u[k] // n for k in ("prompt_tokens", "completion_tokens", "total_tokens")}
         recs = []
         for rid in range(1, n + 1):
             cid, row = pack[rid - 1]
             rec = {"_id": cid}
             rec.update(compute_regex_columns(self.pc.regex_columns, row))
             rec.update(mapping.get(rid, {}))
-            rec.update({
-                "_status": "ok", "_error": None, "_retries": res["retries"],
-                "_samples": 1, "_confidence": 1.0, "_pack_size": n,
-                "_prompt_tokens": u["prompt_tokens"] // n,
-                "_completion_tokens": u["completion_tokens"] // n,
-                "_total_tokens": u["total_tokens"] // n,
-                "_cost": round(cost / n, 6), "_latency_s": pack_lat,
-            })
+            rec.update(self._meta(
+                status="ok", error=None, retries=res["retries"], samples=1,
+                confidence=1.0, usage=row_usage, cost=row_cost, latency=pack_lat, pack_size=n,
+            ))
             self._append_ckpt(rec)
             recs.append(rec)
         return recs

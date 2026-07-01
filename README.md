@@ -171,10 +171,11 @@ chunk_size: 5000                 # >0 = читать/обрабатывать п
 output:
   results_file: results.csv      # ОБЯЗАТЕЛЬНО .csv (проверяется на загрузке конфига)
 ```
-Запуск (resumable — повторный запуск продолжает с места обрыва):
+Запуск под своим профилем (`<профиль>` — папка в `configs/`, см. раздел «Профили»; resumable —
+повторный запуск продолжает с места обрыва):
 ```powershell
-.venv\Scripts\python.exe scripts\run_stream.py --profile segmentation --estimate   # оценка токенов/$
-.venv\Scripts\python.exe scripts\run_stream.py --profile segmentation               # сам прогон
+.venv\Scripts\python.exe scripts\run_stream.py --profile <профиль> --estimate   # оценка токенов/$
+.venv\Scripts\python.exe scripts\run_stream.py --profile <профиль>               # сам прогон
 ```
 - **Память** ограничена одним чанком; результат **дописывается** в CSV по мере обработки.
 - **Resume**: прогресс в `<results>.progress.json` + чекпойнт — при обрыве готовые чанки пропускаются,

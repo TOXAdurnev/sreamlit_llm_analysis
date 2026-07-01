@@ -5,8 +5,8 @@
   chunk_size=0 → весь файл в память.
 
 Примеры:
-  .venv\\Scripts\\python.exe scripts\\run_stream.py --profile segmentation --estimate
-  .venv\\Scripts\\python.exe scripts\\run_stream.py --profile segmentation
+  .venv\\Scripts\\python.exe scripts\\run_stream.py --profile default --estimate
+  .venv\\Scripts\\python.exe scripts\\run_stream.py --profile default
 
 Повторный запуск чанк-режима = resume (готовые чанки пропускаются). Можно гнать в фоне.
 """
@@ -30,7 +30,7 @@ from llm_pipeline import stream
 
 def main():
     ap = argparse.ArgumentParser(description="Чанк-прогон большого CSV по профилю")
-    ap.add_argument("--profile", default="segmentation", help="имя профиля в configs/")
+    ap.add_argument("--profile", default="default", help="имя профиля в configs/")
     ap.add_argument("--estimate", action="store_true", help="только оценка токенов/стоимости")
     args = ap.parse_args()
 

@@ -124,6 +124,9 @@ def estimate(model_cfg, prompt_cfg, sample_rows: int = 20) -> dict:
     """Оценка токенов/стоимости на маленькой выборке × число строк (dry-run перед 1М)."""
     import pandas as pd
 
+    # работаем на копии — не мутируем конфиг вызывающего (иначе оценочный checkpoint утечёт в прогон)
+    model_cfg = model_cfg.model_copy(deep=True)
+
     with open(model_cfg.input.file, encoding="utf-8") as f:
         total = max(sum(1 for _ in f) - 1, 0)
 
