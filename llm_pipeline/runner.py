@@ -327,8 +327,9 @@ class PipelineRunner:
 
     def process_items(self, items, desc="") -> list:
         """Обработать (id, row): построчно или пакетами по pack_size (pack с фолбэком на 1)."""
-        ps = max(1, self.mc.pack_size)
+        ps = self.mc.effective_pack_size
         if ps > 1 and self.mc.n_samples > 1:
+            print("[!] pack_size>1 несовместим с n_samples>1 — пакет отключён, идём построчно.")
             ps = 1  # pack несовместим с self-consistency
         if ps <= 1 or not self.pc.llm_columns:
             return parallel_map(items, self._process_row, self.mc.workers, desc=desc)

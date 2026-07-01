@@ -1,10 +1,14 @@
-"""Потоковый чанк-прогон профиля над большим CSV (resumable).
+"""Прогон профиля из CLI — режим (чанки/батчи) берётся из model.yaml.
+
+Режим выбирается конфигом (chunk_size, pack_size); скрипт просто зовёт lp.run_pipeline:
+  chunk_size>0 → потоковый чанк-режим (resumable, для больших CSV);
+  chunk_size=0 → весь файл в память.
 
 Примеры:
   .venv\\Scripts\\python.exe scripts\\run_stream.py --profile segmentation --estimate
   .venv\\Scripts\\python.exe scripts\\run_stream.py --profile segmentation
 
-Повторный запуск = resume (готовые чанки пропускаются). Можно гнать в фоне.
+Повторный запуск чанк-режима = resume (готовые чанки пропускаются). Можно гнать в фоне.
 """
 from __future__ import annotations
 
@@ -32,17 +36,14 @@ def main():
 
     mc, pc, jc = lp.load_profile(args.profile)
     print(f"профиль: {args.profile} | модель: {mc.model} | chunk_size: {mc.chunk_size} "
-          f"| workers: {mc.workers} | выход: {mc.output.dir}/{mc.output.results_file}")
+          f"| pack_size: {mc.effective_pack_size} | workers: {mc.workers} "
+          f"| выход: {mc.output.dir}/{mc.output.results_file}")
 
     if args.estimate:
         stream.estimate(mc, pc)
         return
 
-    if mc.chunk_size <= 0:
-        print("[!] chunk_size=0 в model.yaml — для чанк-режима укажи chunk_size>0 (напр. 5000).")
-        return
-
-    stream.run_streaming(mc, pc)
+    lp.run_pipeline(mc, pc)  # режим (чанки/весь файл) выбирается из конфига
 
 
 if __name__ == "__main__":

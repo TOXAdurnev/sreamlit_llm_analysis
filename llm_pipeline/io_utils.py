@@ -47,6 +47,20 @@ def read_input(model_cfg: ModelConfig) -> pd.DataFrame:
     return prepare_ids(df, ic.id_field)
 
 
+def preview_input(model_cfg: ModelConfig, n: int = 5) -> pd.DataFrame:
+    """Лёгкое превью входа (первые n строк) без загрузки всего файла.
+
+    Для §1/§2 тетрадки и чанк-режима, где весь файл (до 1М строк) грузить нельзя.
+    """
+    ic = model_cfg.input
+    p = str(ic.file).lower()
+    if p.endswith((".xlsx", ".xls")):
+        df = pd.read_excel(ic.file, sheet_name=ic.sheet, nrows=n)
+    else:
+        df = pd.read_csv(ic.file, nrows=n)
+    return prepare_ids(df, ic.id_field)
+
+
 def build_merged(original_df, results_df, judge_df=None) -> pd.DataFrame:
     """Исходник + результаты (+ судья) по ключу _id — готовый файл для выгрузки и метрик."""
     merged = original_df.merge(results_df, on="_id", how="left", suffixes=("", "_res"))

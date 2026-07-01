@@ -42,7 +42,7 @@ class ModelConfig(BaseModel):
     n_samples: int = 1                # >1 = self-consistency: N сэмплов на строку + голосование
     sample_temperature: float = 0.7   # температура сэмплов при n_samples>1 (нужен разброс)
     chunk_size: int = 0               # >0 = потоковый чанк-режим (для больших CSV); 0 = весь файл
-    pack_size: int = 1                # >1 = N строк в одном запросе (быстрее/дешевле; фолбэк на 1)
+    pack_size: int = 0                # >1 = N строк в одном запросе (батчи; фолбэк на 1); 0/1 = по одной
     workers: int = 8
     max_retries: int = 4
     timeout: float = 60.0
@@ -64,6 +64,29 @@ class ModelConfig(BaseModel):
         # быстрый override провайдера без правки YAML: LLM_PROVIDER=mock|openai
         if os.getenv("LLM_PROVIDER"):
             self.provider = os.getenv("LLM_PROVIDER")
+        return self
+
+    # ----- режимы прогона (0 = выключено) -----
+    @property
+    def chunked(self) -> bool:
+        """chunk_size > 0 → потоковый чанк-режим; иначе весь файл в память."""
+        return self.chunk_size > 0
+
+    @property
+    def effective_pack_size(self) -> int:
+        """Сколько строк слать за запрос: 0/1 → по одной, N>1 → батч (pack)."""
+        return max(1, self.pack_size)
+
+    @model_validator(mode="after")
+    def _validate_modes(self):
+        if self.chunk_size < 0:
+            raise ValueError("chunk_size не может быть отрицательным (0 = весь файл, >0 = чанки)")
+        if self.pack_size < 0:
+            raise ValueError("pack_size не может быть отрицательным (0/1 = по одной строке, >1 = батч)")
+        if self.chunked and not str(self.output.results_file).lower().endswith(".csv"):
+            raise ValueError(
+                "chunk_size > 0 (чанк-режим) требует output.results_file с расширением .csv "
+                "(xlsx не держит большие файлы). Укажи results_file: results.csv")
         return self
 
 
