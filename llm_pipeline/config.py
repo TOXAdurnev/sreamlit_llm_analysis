@@ -41,6 +41,8 @@ class ModelConfig(BaseModel):
     max_tokens: int = 1024
     n_samples: int = 1                # >1 = self-consistency: N сэмплов на строку + голосование
     sample_temperature: float = 0.7   # температура сэмплов при n_samples>1 (нужен разброс)
+    chunk_size: int = 0               # >0 = потоковый чанк-режим (для больших CSV); 0 = весь файл
+    pack_size: int = 1                # >1 = N строк в одном запросе (быстрее/дешевле; фолбэк на 1)
     workers: int = 8
     max_retries: int = 4
     timeout: float = 60.0
@@ -77,9 +79,12 @@ class ColumnSpec(BaseModel):
     type: ColumnType
     prompt: str = ""
     options: list[str] | None = None
+    options_file: str | None = None           # подгрузить options (enum) из файла-справочника
+    options_sheet: str | int = 0
+    options_column: str | None = None
     range: list[float] | None = None
-    inputs: list[str] | None = None          # свой набор входов для столбца
-    source: Literal["llm", "regex"] = "llm"   # regex = детерминированный подсчёт
+    inputs: list[str] | None = None           # свой набор входов для столбца
+    source: Literal["llm", "regex"] = "llm"    # regex = детерминированный подсчёт
     pattern: str | None = None
 
     @field_validator("range")
@@ -91,8 +96,10 @@ class ColumnSpec(BaseModel):
 
     @model_validator(mode="after")
     def _consistency(self):
-        if self.type == "category" and not self.options:
-            raise ValueError(f"столбец '{self.name}': type=category требует options")
+        if self.type == "category" and not self.options and not self.options_file:
+            raise ValueError(f"столбец '{self.name}': type=category требует options или options_file")
+        if self.options_file and not self.options_column:
+            raise ValueError(f"столбец '{self.name}': options_file требует options_column")
         if self.source == "regex" and not self.pattern:
             raise ValueError(f"столбец '{self.name}': source=regex требует pattern")
         return self
@@ -161,8 +168,23 @@ def load_model_config(path="configs/default/model.yaml") -> ModelConfig:
     return ModelConfig(**_load_yaml(path)).resolve_env()
 
 
+def _resolve_option_files(pc: PromptConfig) -> PromptConfig:
+    """Подгрузить options (enum) из файла-справочника для столбцов с options_file."""
+    import pandas as pd
+    for c in pc.columns:
+        if c.options_file and not c.options:
+            p = str(c.options_file)
+            if p.lower().endswith((".xlsx", ".xls")):
+                df = pd.read_excel(c.options_file, sheet_name=c.options_sheet)
+            else:
+                df = pd.read_csv(c.options_file)
+            vals = df[c.options_column].dropna().astype(str).str.strip()
+            c.options = list(dict.fromkeys(vals))  # уникальные, порядок сохранён
+    return pc
+
+
 def load_prompt_config(path="configs/default/prompt.yaml") -> PromptConfig:
-    return PromptConfig(**_load_yaml(path))
+    return _resolve_option_files(PromptConfig(**_load_yaml(path)))
 
 
 def load_judge_config(path="configs/default/judge.yaml") -> JudgeConfig:

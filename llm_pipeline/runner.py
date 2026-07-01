@@ -21,8 +21,8 @@ from tqdm.auto import tqdm
 from .aggregate import aggregate_samples
 from .client import LLMClient
 from .config import ModelConfig, PromptConfig, ColumnSpec
-from .prompt_builder import build_messages
-from .schema_builder import build_json_schema, validate_against_schema
+from .prompt_builder import build_messages, build_pack_messages
+from .schema_builder import build_json_schema, build_pack_schema, validate_against_schema, validate_pack
 
 
 # ---------- ошибки и backoff ----------
@@ -175,6 +175,10 @@ class PipelineRunner:
         self.val_schema = build_json_schema(prompt_cfg.columns, wire=False)  # для проверки (с границами)
         # mock-генератору отдаём схему с границами, чтобы значения проходили валидацию
         self._client_schema = self.val_schema if model_cfg.provider == "mock" else self.api_schema
+        # схемы для pack-режима (N строк в одном запросе)
+        self.pack_api_schema = build_pack_schema(prompt_cfg.columns, wire=True)
+        self.pack_val_schema = build_pack_schema(prompt_cfg.columns, wire=False)
+        self._pack_client_schema = self.pack_val_schema if model_cfg.provider == "mock" else self.pack_api_schema
         self.rate_limiter = RateLimiter(model_cfg.rate_limit_rpm)
         self._ckpt_lock = threading.Lock()
         self._ckpt_path = Path(model_cfg.output.dir) / model_cfg.output.checkpoint_file
@@ -274,6 +278,64 @@ class PipelineRunner:
         self._append_ckpt(rec)
         return rec
 
+    # ----- обработка пакета (N строк в одном запросе) -----
+    def _process_pack(self, pack) -> list:
+        """pack: [(id, row), ...]. Один запрос на N строк; при рассинхроне — фолбэк построчно."""
+        n = len(pack)
+        llm_cols = self.pc.llm_columns
+        if not llm_cols or n == 1:
+            return [self._process_row(it) for it in pack]
+
+        t0 = time.monotonic()
+        numbered = [(i + 1, pack[i][1]) for i in range(n)]
+        messages = build_pack_messages(
+            self.pc.header, llm_cols, numbered, self.mc.input.input_fields,
+            json_object_mode=self.client.json_object_mode,
+        )
+        res = call_with_retry(
+            self.client, messages, self._pack_client_schema,
+            validate_fn=lambda d: validate_pack(self.pack_val_schema, d, n),
+            model=self.mc.model, temperature=self.mc.temperature,
+            max_tokens=self.mc.max_tokens, max_retries=self.mc.max_retries,
+            backoff_base=self.mc.backoff_base, rate_limiter=self.rate_limiter,
+        )
+        if not res["ok"]:
+            return [self._process_row(it) for it in pack]  # надёжный фолбэк построчно
+
+        mapping = res["data"]  # {row_id: {поля}}
+        u = res["usage"]
+        pack_lat = round(time.monotonic() - t0, 3)
+        cost = (u["prompt_tokens"] / 1000 * self.mc.pricing.input_per_1k
+                + u["completion_tokens"] / 1000 * self.mc.pricing.output_per_1k)
+        recs = []
+        for rid in range(1, n + 1):
+            cid, row = pack[rid - 1]
+            rec = {"_id": cid}
+            rec.update(compute_regex_columns(self.pc.regex_columns, row))
+            rec.update(mapping.get(rid, {}))
+            rec.update({
+                "_status": "ok", "_error": None, "_retries": res["retries"],
+                "_samples": 1, "_confidence": 1.0, "_pack_size": n,
+                "_prompt_tokens": u["prompt_tokens"] // n,
+                "_completion_tokens": u["completion_tokens"] // n,
+                "_total_tokens": u["total_tokens"] // n,
+                "_cost": round(cost / n, 6), "_latency_s": pack_lat,
+            })
+            self._append_ckpt(rec)
+            recs.append(rec)
+        return recs
+
+    def process_items(self, items, desc="") -> list:
+        """Обработать (id, row): построчно или пакетами по pack_size (pack с фолбэком на 1)."""
+        ps = max(1, self.mc.pack_size)
+        if ps > 1 and self.mc.n_samples > 1:
+            ps = 1  # pack несовместим с self-consistency
+        if ps <= 1 or not self.pc.llm_columns:
+            return parallel_map(items, self._process_row, self.mc.workers, desc=desc)
+        packs = [items[i:i + ps] for i in range(0, len(items), ps)]
+        pack_recs = parallel_map(packs, self._process_pack, self.mc.workers, desc=desc)
+        return [r for pack in pack_recs for r in pack]
+
     # ----- префлайт -----
     def _preflight(self):
         """Один минимальный запрос перед прогоном: при проблеме связи/ключа/модели
@@ -319,7 +381,7 @@ class PipelineRunner:
             print(f"[resume] пропущено уже посчитанных: {len(done)}")
         if items:
             self._preflight()
-            parallel_map(items, self._process_row, self.mc.workers, desc="LLM-анализ")
+            self.process_items(items, desc="LLM-анализ")
         result = self._collect()
         self._report_errors(result)
         return result

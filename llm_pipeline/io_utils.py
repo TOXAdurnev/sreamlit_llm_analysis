@@ -84,3 +84,44 @@ def save_results(merged: pd.DataFrame, output_cfg: OutputConfig) -> str:
     else:
         _write_xlsx_safe(merged, path)
     return path
+
+
+# ============================================================
+#  Потоковый чанк-режим (большие CSV, §3 для 1М строк)
+# ============================================================
+
+def iter_input_chunks(model_cfg: ModelConfig):
+    """Генератор (chunk_index, DataFrame) с готовым _id. Память — один чанк за раз."""
+    ic = model_cfg.input
+    if str(ic.file).lower().endswith((".xlsx", ".xls")):
+        raise ValueError("Чанк-режим поддерживает только CSV (xlsx не держит 1М строк). "
+                         "Сохрани вход как CSV.")
+    limit = ic.limit if ic.limit and ic.limit > 0 else None
+    read, offset = 0, 0
+    for i, chunk in enumerate(pd.read_csv(ic.file, chunksize=model_cfg.chunk_size)):
+        if limit is not None:
+            if read >= limit:
+                break
+            if read + len(chunk) > limit:
+                chunk = chunk.iloc[: limit - read]
+        read += len(chunk)
+        # глобальный сквозной индекс — чтобы id_field: auto не пересекался между чанками
+        chunk.index = range(offset, offset + len(chunk))
+        offset += len(chunk)
+        yield i, prepare_ids(chunk, ic.id_field)
+
+
+def output_columns(sample_chunk: pd.DataFrame, prompt_cfg, n_samples: int) -> list[str]:
+    """Фиксированный порядок колонок выходного CSV (чтобы строки не «рвались» между чанками)."""
+    orig = list(sample_chunk.columns)
+    out_fields = [c.name for c in prompt_cfg.columns]
+    conf = [f"{c.name}_conf" for c in prompt_cfg.llm_columns] if n_samples > 1 else []
+    meta = ["_status", "_error", "_retries", "_samples", "_confidence", "_pack_size",
+            "_prompt_tokens", "_completion_tokens", "_total_tokens", "_cost", "_latency_s"]
+    return list(dict.fromkeys(orig + out_fields + conf + meta))
+
+
+def append_csv(chunk_df: pd.DataFrame, path: str, columns: list[str], write_header: bool):
+    """Дописать чанк в выходной CSV с фиксированным набором колонок."""
+    chunk_df.reindex(columns=columns).to_csv(
+        path, mode="a", header=write_header, index=False, encoding="utf-8-sig")

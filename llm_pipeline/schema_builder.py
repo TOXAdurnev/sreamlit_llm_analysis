@@ -92,3 +92,50 @@ def validate_against_schema(schema: dict, data: dict) -> tuple[bool, list[str], 
         coerced[key] = val
 
     return (len(errors) == 0, errors, coerced)
+
+
+# ---------- pack-режим: N строк в одном запросе ----------
+
+def build_pack_schema(columns: list[ColumnSpec], name: str = "pack", wire: bool = False) -> dict:
+    """Схема ответа на пакет: объект {items: [ {row_id, <поля>}, ... ]}."""
+    item_props: dict[str, Any] = {"row_id": {"type": "integer", "description": "номер строки (1..N)"}}
+    required = ["row_id"]
+    for c in columns:
+        if c.source != "llm":
+            continue
+        item_props[c.name] = field_schema(c, wire=wire)
+        required.append(c.name)
+    item = {"type": "object", "properties": item_props, "required": required,
+            "additionalProperties": False}
+    return {"type": "object", "properties": {"items": {"type": "array", "items": item}},
+            "required": ["items"], "additionalProperties": False}
+
+
+def validate_pack(pack_schema: dict, data: dict, expected_n: int) -> tuple[bool, list[str], dict]:
+    """Проверяет пакетный ответ и раскладывает по row_id. Возвращает (ok, errors, {row_id: поля})."""
+    items = data.get("items") if isinstance(data, dict) else None
+    if not isinstance(items, list):
+        return False, ["нет массива items"], {}
+    item_schema = pack_schema["properties"]["items"]["items"]
+    mapping: dict[int, dict] = {}
+    errors: list[str] = []
+    for it in items:
+        if not isinstance(it, dict):
+            errors.append("item не объект")
+            continue
+        try:
+            rid = int(it.get("row_id"))
+        except (TypeError, ValueError):
+            errors.append(f"плохой row_id: {it.get('row_id')!r}")
+            continue
+        ok, errs, coerced = validate_against_schema(item_schema, it)
+        if not ok:
+            errors.append(f"строка {rid}: {'; '.join(errs)}")
+            continue
+        coerced.pop("row_id", None)
+        mapping[rid] = coerced
+    missing = [i for i in range(1, expected_n + 1) if i not in mapping]
+    if missing:
+        errors.append(f"нет row_id: {missing}")
+    ok = not errors and len(mapping) == expected_n
+    return ok, errors, mapping

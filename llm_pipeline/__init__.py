@@ -1,5 +1,5 @@
 """LLM-аналитический пайплайн: конфиг → прогон → судья → метрики."""
-from . import io_utils, metrics, tracking
+from . import io_utils, metrics, stream, tracking
 from .client import LLMClient
 from .config import (
     ColumnSpec, JudgeConfig, ModelConfig, PromptConfig,
@@ -15,5 +15,5 @@ __all__ = [
     "load_configs", "load_model_config", "load_prompt_config", "load_judge_config", "load_profile",
     "build_json_schema", "validate_against_schema", "build_messages", "render_inputs",
     "LLMClient", "PipelineRunner", "Judge", "build_judge_schema",
-    "metrics", "io_utils", "tracking",
+    "metrics", "io_utils", "tracking", "stream",
 ]

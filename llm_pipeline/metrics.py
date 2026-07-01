@@ -63,11 +63,12 @@ def evaluate(merged: pd.DataFrame, prompt_cfg: PromptConfig, model_cfg: ModelCon
 
 def confusion(merged: pd.DataFrame, pred_col: str, gt_col: str) -> pd.DataFrame:
     from sklearn.metrics import confusion_matrix
-    yp = _series(merged, pred_col).astype(str)
-    yt = _series(merged, gt_col).astype(str)
-    mask = (yt != "nan") & (yp != "nan")
-    labels = sorted(set(yt[mask]) | set(yp[mask]))
-    cm = confusion_matrix(yt[mask], yp[mask], labels=labels)
+    yp = _series(merged, pred_col)
+    yt = _series(merged, gt_col)
+    mask = yt.notna() & yp.notna()  # сначала отсекаем NaN (надёжно), потом в строки
+    yt, yp = yt[mask].astype(str), yp[mask].astype(str)
+    labels = sorted(set(yt) | set(yp))
+    cm = confusion_matrix(yt, yp, labels=labels)
     return pd.DataFrame(cm, index=[f"эталон:{l}" for l in labels],
                         columns=[f"pred:{l}" for l in labels])
 

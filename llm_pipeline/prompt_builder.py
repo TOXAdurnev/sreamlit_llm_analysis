@@ -19,6 +19,8 @@ def render_inputs(row: dict, fields: list[str]) -> str:
 
 def _hint(col: ColumnSpec) -> str:
     if col.type == "category" and col.options:
+        if len(col.options) > 20:  # большой справочник — не дублируем в текст, его несёт схема
+            return f" (одно значение из справочника, {len(col.options)} вариантов)"
         return f" (одно из: {', '.join(col.options)})"
     if col.type == "bool":
         return " (true/false)"
@@ -66,6 +68,38 @@ def build_messages(
     if json_object_mode:
         keys = ", ".join(c.name for c in llm_columns)
         parts.append(f"\nВерни СТРОГО валидный JSON-объект с ключами: {keys}. Без пояснений и текста вокруг.")
+
+    return [
+        {"role": "system", "content": system},
+        {"role": "user", "content": "\n".join(parts)},
+    ]
+
+
+def build_pack_messages(
+    header: str,
+    llm_columns: list[ColumnSpec],
+    numbered_rows: list,          # [(row_id:int, row:dict), ...]
+    global_inputs: list[str],
+    json_object_mode: bool = False,
+) -> list[dict]:
+    """Один промпт на пакет из N строк: пронумерованные входы → массив объектов с row_id."""
+    used = list(global_inputs)
+    for c in llm_columns:
+        for f in (c.inputs or []):
+            if f not in used:
+                used.append(f)
+
+    blocks = [f"[Строка {rid}]\n{render_inputs(row, used)}" for rid, row in numbered_rows]
+    system = header.format(inputs="\n\n".join(blocks))
+
+    n = len(numbered_rows)
+    parts = [f"Выше {n} строк (пронумерованы [Строка 1..{n}]). Обработай КАЖДУЮ независимо.",
+             "Для каждой строки верни объект с полем row_id (её номер) и полями:"]
+    for i, c in enumerate(llm_columns, 1):
+        parts.append(f"{i}. {c.name}{_hint(c)}: {c.prompt}")
+    parts.append(f"\nВерни РОВНО {n} объектов (по одному на строку), row_id от 1 до {n}, ничего не пропуская.")
+    if json_object_mode:
+        parts.append('Формат: {"items": [{"row_id": 1, ...}, ...]}')
 
     return [
         {"role": "system", "content": system},

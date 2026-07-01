@@ -1,0 +1,51 @@
+# ============================================================
+#  Профиль segmentation — модель и вход
+# ============================================================
+
+provider: openai
+model: gpt-4o-mini
+
+temperature: 0
+max_tokens: 256          # ответ короткий — только сегмент
+
+n_samples: 1             # >1 = self-consistency (полезно для спорных описаний)
+sample_temperature: 0.7
+
+# Большие CSV (напр. 1М строк): поставь chunk_size > 0 (напр. 5000) — потоковый режим
+# с ограниченной памятью и resume. Выход тогда ДОЛЖЕН быть .csv (см. output ниже).
+# Запуск: scripts/run_stream.py --profile segmentation (сначала --estimate).
+chunk_size: 0
+
+# pack_size > 1 = передавать N строк в одном запросе (быстрее/дешевле на коротких строках:
+# общий справочник шлётся 1 раз на N). Есть проверка row_id + фолбэк на «1 строка = 1 запрос».
+# Держать при n_samples: 1. Разумно 5–10.
+pack_size: 1
+
+workers: 8               # для 1М можно поднять (20–50) в пределах лимитов API
+max_retries: 4
+timeout: 60
+backoff_base: 2
+rate_limit_rpm: 0
+preflight: true
+
+structured_output: json_schema
+
+# --- Входные данные ---
+# Замени на свой файл с описаниями сайтов и укажи колонку описания в input_fields.
+input:
+  file: data/input/companies_demo.csv    # ← демо; поставь свой файл (xlsx/csv)
+  sheet: 0
+  id_field: id
+  input_fields: [description]            # ← колонка(и) с описанием компании
+  limit: 0
+  ground_truth: {}                       # если есть размеченный сегмент — {segment: <колонка эталона>}
+
+pricing:
+  input_per_1k: 0
+  output_per_1k: 0
+
+output:
+  dir: data/output
+  results_file: results.xlsx   # для chunk_size>0 поставь results.csv (xlsx не держит 1М строк)
+  checkpoint_file: checkpoint.jsonl
+  resume: true
