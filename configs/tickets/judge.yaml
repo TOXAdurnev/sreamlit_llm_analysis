@@ -1,0 +1,23 @@
+# ============================================================
+#  Профиль tickets — судья (LLM-as-judge)
+# ============================================================
+
+enabled: true
+model: gpt-4o
+temperature: 0
+max_tokens: 1024
+comments: true
+
+criteria:
+  - name: classification_correctness
+    prompt: "Насколько корректна категория обращения по тексту?"
+  - name: priority_adequacy
+    prompt: "Насколько адекватны priority и needs_human содержанию обращения?"
+  - name: overall_trust
+    prompt: "Можно ли доверять этому триажу без проверки человеком? Учти всё в совокупности."
+
+verdict_prompt: "Дай общий вердикт: качественно ли LLM провела триаж обращения?"
+verdict_options: [хорошо, сомнительно, плохо]
+verdict_mode: from_scores
+verdict_agg: mean
+verdict_thresholds: [4.0, 2.5]

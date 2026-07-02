@@ -1,0 +1,47 @@
+# ============================================================
+#  Профиль reviews — анализ отзывов о товарах (модель + вход)
+# ============================================================
+
+provider: openai
+model: gpt-4o-mini
+
+temperature: 0
+max_tokens: 512
+
+n_samples: 1
+sample_temperature: 0.7
+
+chunk_size: 0            # 0 = весь файл; >0 = потоковые чанки (тогда results_file: .csv)
+pack_size: 0             # 0/1 = по одной строке; >1 = батч из N строк в запросе
+
+workers: 8
+max_retries: 4
+timeout: 60
+backoff_base: 2
+rate_limit_rpm: 0
+preflight: true
+
+structured_output: json_schema
+
+input:
+  file: data/input/reviews.csv
+  sheet: 0
+  id_field: id
+  input_fields: [review_text]
+  limit: 0
+  ground_truth:
+    sentiment: gt_sentiment
+    recommends: gt_recommends
+    rating: gt_rating
+    aspect: gt_aspect
+
+# gpt-4o-mini (USD за 1K токенов) — чтобы _cost был осмысленным
+pricing:
+  input_per_1k: 0.00015
+  output_per_1k: 0.0006
+
+output:
+  dir: data/output
+  results_file: results.csv
+  checkpoint_file: checkpoint.jsonl
+  resume: true

@@ -1,0 +1,25 @@
+# ============================================================
+#  Профиль reviews — судья (LLM-as-judge)
+# ============================================================
+
+enabled: true
+model: gpt-4o
+temperature: 0
+max_tokens: 1024
+comments: true
+
+criteria:
+  - name: summary_quality
+    prompt: "Насколько точно поле summary отражает суть отзыва?"
+  - name: classification_correctness
+    prompt: "Насколько корректны sentiment, recommends и aspect по тексту отзыва?"
+  - name: rating_adequacy
+    prompt: "Насколько адекватна выставленная оценка rating (1–5) содержанию отзыва?"
+  - name: overall_trust
+    prompt: "Можно ли доверять этому разбору без проверки человеком? Учти всё в совокупности."
+
+verdict_prompt: "Дай общий вердикт: качественно ли LLM разобрала отзыв?"
+verdict_options: [хорошо, сомнительно, плохо]
+verdict_mode: from_scores
+verdict_agg: mean
+verdict_thresholds: [4.0, 2.5]

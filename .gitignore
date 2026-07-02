@@ -5,6 +5,11 @@ __pycache__/
 *.pyc
 .ipynb_checkpoints/
 
+# Демо/входные данные — генерируются scripts/generate_demo_data.py, в репозиторий не кладём
+data/input/*.csv
+data/input/*.xlsx
+!data/input/.gitkeep
+
 # Результаты прогона (но папку оставляем)
 data/output/*
 !data/output/.gitkeep

@@ -1,10 +1,11 @@
-"""Генерация демо-данных: синтетические звонки оператор<->клиент.
+"""Генерация демо-данных для трёх задач-профилей (эталон встроен в gt_*-колонки).
 
-На выходе data/input/calls.xlsx со столбцами:
-  id, dialogue_text  — вход для LLM,
-  gt_* (tonality, client_satisfied, quality_score, issue_category, product) — эталон для §6.
+  data/input/calls.csv   — звонки оператор<->клиент (профиль default);
+                           текст с метками '=== Диалог N ===' (regex-столбец dialogues_count).
+  data/input/reviews.csv — отзывы о товарах (профиль reviews).
+  data/input/tickets.csv — обращения в поддержку (профиль tickets).
 
-Текст содержит метки '=== Диалог N ===' — на них настроен regex-столбец dialogues_count.
+Все сэмплируются из сценариев-шаблонов с известными метками (seed=42, воспроизводимо).
 """
 from __future__ import annotations
 
@@ -104,7 +105,7 @@ def build_text(scenarios) -> str:
     return "\n\n".join(blocks)
 
 
-def main():
+def gen_calls():
     random.seed(SEED)
     rows = []
     for idx in range(1, N_ROWS + 1):
@@ -123,12 +124,119 @@ def main():
             "gt_issue_category": primary["category"],
             "gt_product": primary["product"],
         })
+    _save(rows, OUT, ["id", "gt_issue_category", "gt_tonality", "gt_quality_score"])
 
+
+# ============================================================
+#  Отзывы о товарах (профиль reviews)
+# ============================================================
+
+REVIEWS = [
+    dict(sentiment="позитивный", recommends=True, rating=5, aspect="качество",
+         text="Куртка отличного качества, тёплая, швы ровные. Ношу вторую неделю — доволен, советую."),
+    dict(sentiment="негативный", recommends=False, rating=2, aspect="качество",
+         text="Через неделю на ботинках треснула подошва. Качество совсем не соответствует цене, брать не стоит."),
+    dict(sentiment="позитивный", recommends=True, rating=4, aspect="цена",
+         text="За такие деньги — отличный набор посуды. Дешевле, чем в магазинах, а выглядит достойно."),
+    dict(sentiment="негативный", recommends=False, rating=2, aspect="цена",
+         text="Цена завышена вдвое. Обычный чехол, ничем не лучше дешёвых аналогов. Переплата."),
+    dict(sentiment="позитивный", recommends=True, rating=5, aspect="доставка",
+         text="Заказ приехал на день раньше срока, упаковка целая. Очень доволен скоростью доставки!"),
+    dict(sentiment="негативный", recommends=False, rating=1, aspect="доставка",
+         text="Ждал посылку три недели вместо пяти дней. Коробка помята. Ужасная логистика, не советую."),
+    dict(sentiment="позитивный", recommends=True, rating=5, aspect="поддержка",
+         text="Товар пришёл с браком, но поддержка мгновенно заменила без лишних вопросов. Спасибо за сервис!"),
+    dict(sentiment="негативный", recommends=False, rating=2, aspect="поддержка",
+         text="Пытался вернуть неисправный товар — поддержка неделю игнорирует, отписки. Отвратительно."),
+    dict(sentiment="нейтральный", recommends=True, rating=3, aspect="качество",
+         text="Наушники нормальные: звук средний, но за свои деньги ок. Ничего выдающегося, но пользоваться можно."),
+    dict(sentiment="нейтральный", recommends=False, rating=3, aspect="другое",
+         text="Товар как на картинке, работает. Но и восторга нет — обычная вещь, брать или нет решайте сами."),
+    dict(sentiment="позитивный", recommends=True, rating=4, aspect="другое",
+         text="В целом доволен покупкой, пользуюсь каждый день. Мелкие придирки есть, но рекомендую."),
+    dict(sentiment="негативный", recommends=False, rating=1, aspect="качество",
+         text="Полный брак: не включается из коробки. Потерянные деньги и время, категорически не советую."),
+]
+
+
+def gen_reviews():
+    random.seed(SEED + 1)
+    rows = []
+    for idx in range(1, N_ROWS + 1):
+        sc = random.choice(REVIEWS)
+        rows.append({
+            "id": f"REV-{idx:04d}",
+            "review_text": sc["text"],
+            "gt_sentiment": sc["sentiment"],
+            "gt_recommends": sc["recommends"],
+            "gt_rating": sc["rating"],
+            "gt_aspect": sc["aspect"],
+        })
+    _save(rows, Path("data/input/reviews.csv"),
+          ["id", "gt_sentiment", "gt_recommends", "gt_rating", "gt_aspect"])
+
+
+# ============================================================
+#  Обращения в поддержку (профиль tickets)
+# ============================================================
+
+TICKETS = [
+    dict(category="баг", priority="высокий", needs_human=True,
+         text="Приложение вылетает при оплате, деньги списались, а заказ не оформился!"),
+    dict(category="баг", priority="средний", needs_human=True,
+         text="После обновления кнопка «сохранить» не работает на странице профиля."),
+    dict(category="вопрос", priority="низкий", needs_human=False,
+         text="Здравствуйте, а есть ли тёмная тема в приложении?"),
+    dict(category="вопрос", priority="низкий", needs_human=False,
+         text="Подскажите, как сменить язык интерфейса на английский?"),
+    dict(category="оплата", priority="высокий", needs_human=True,
+         text="С меня дважды списали деньги за одну подписку. Верните лишнее!"),
+    dict(category="оплата", priority="средний", needs_human=True,
+         text="Оплатил заказ, но чек на почту так и не пришёл. Нужен для отчётности."),
+    dict(category="аккаунт", priority="высокий", needs_human=True,
+         text="Не могу войти третий день, письмо для сброса пароля не приходит. Там оплаченный аккаунт!"),
+    dict(category="аккаунт", priority="средний", needs_human=True,
+         text="Хочу полностью удалить свой аккаунт и все данные. Как это сделать?"),
+    dict(category="предложение", priority="низкий", needs_human=False,
+         text="Было бы здорово добавить экспорт отчётов в PDF."),
+    dict(category="предложение", priority="низкий", needs_human=False,
+         text="Предлагаю сделать виджет на главный экран телефона."),
+    dict(category="баг", priority="высокий", needs_human=True,
+         text="После обновления пропали все мои сохранённые данные! Это критично."),
+    dict(category="вопрос", priority="средний", needs_human=False,
+         text="Почему перестала работать синхронизация между устройствами после последнего апдейта?"),
+]
+
+
+def gen_tickets():
+    random.seed(SEED + 2)
+    rows = []
+    for idx in range(1, N_ROWS + 1):
+        sc = random.choice(TICKETS)
+        rows.append({
+            "id": f"TCK-{idx:04d}",
+            "ticket_text": sc["text"],
+            "gt_category": sc["category"],
+            "gt_priority": sc["priority"],
+            "gt_needs_human": sc["needs_human"],
+        })
+    _save(rows, Path("data/input/tickets.csv"),
+          ["id", "gt_category", "gt_priority", "gt_needs_human"])
+
+
+def _save(rows, out: Path, preview_cols):
     df = pd.DataFrame(rows)
-    OUT.parent.mkdir(parents=True, exist_ok=True)
-    df.to_csv(OUT, index=False, encoding="utf-8-sig")
-    print(f"OK: {len(df)} строк -> {OUT}")
-    print(df[["id", "gt_issue_category", "gt_tonality", "gt_quality_score"]].head(8).to_string(index=False))
+    out.parent.mkdir(parents=True, exist_ok=True)
+    df.to_csv(out, index=False, encoding="utf-8-sig")
+    print(f"OK: {len(df)} строк -> {out}")
+    print(df[preview_cols].head(6).to_string(index=False))
+    print()
+
+
+def main():
+    gen_calls()
+    gen_reviews()
+    gen_tickets()
 
 
 if __name__ == "__main__":
