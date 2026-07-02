@@ -58,12 +58,15 @@ _SYSTEM = (
 )
 
 
-def _messages(inputs_block, produced_block, reference_block, criteria_block):
+def _messages(inputs_block, produced_block, reference_block, criteria_block, json_keys=None):
     parts = ["=== Исходные данные ===", inputs_block,
              "\n=== Результат анализа LLM ===", produced_block]
     if reference_block:
         parts += ["\n=== Эталон ===", reference_block]
     parts += ["\n=== Оцени по критериям (1-5) ===", criteria_block]
+    if json_keys:  # json_object-режим: OpenAI требует слово "json" в промпте + перечень ключей
+        parts.append(f"\nВерни СТРОГО валидный JSON-объект с ключами: {json_keys}. "
+                     "Без пояснений и текста вокруг.")
     return [{"role": "system", "content": _SYSTEM},
             {"role": "user", "content": "\n".join(parts)}]
 
@@ -81,6 +84,8 @@ class Judge:
         self.api_schema = build_judge_schema(judge_cfg, wire=True)
         self.val_schema = build_judge_schema(judge_cfg, wire=False)
         self._client_schema = self.val_schema if model_cfg.provider == "mock" else self.api_schema
+        # в json_object-режиме перечисляем ожидаемые ключи (и слово "json" — требование OpenAI)
+        self._json_keys = ", ".join(self.val_schema["properties"]) if self.client.json_object_mode else None
         self.rate_limiter = RateLimiter(model_cfg.rate_limit_rpm)
         self._criteria_block = "\n".join(f"- {c.name}: {c.prompt}" for c in judge_cfg.criteria)
 
@@ -97,7 +102,7 @@ class Judge:
     def _process(self, item) -> dict:
         rid, in_row, res_row = item
         messages = _messages(self._inputs(in_row), self._produced(res_row),
-                             self._reference(in_row), self._criteria_block)
+                             self._reference(in_row), self._criteria_block, self._json_keys)
         res = call_with_retry(
             self.client, messages, self._client_schema,
             validate_fn=lambda d: validate_against_schema(self.val_schema, d),
