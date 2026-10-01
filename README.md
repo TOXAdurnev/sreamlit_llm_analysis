@@ -21,13 +21,13 @@
 
 ## Быстрый запуск
 
-Требуется Python 3.11 или новее. Для первого запуска нужен интернет, чтобы установить библиотеки. Само приложение открывается только на `127.0.0.1` и недоступно другим компьютерам в сети.
+Поддерживается Python 3.11-3.14. Для первого запуска нужен интернет, чтобы установить библиотеки. Само приложение открывается только на `127.0.0.1` и недоступно другим компьютерам в сети.
 
 ### Windows
 
 1. Скачайте репозиторий через **Code → Download ZIP** и распакуйте архив. Можно также использовать `git clone`.
 2. Откройте папку проекта.
-3. Запустите `install_windows.bat`. Он создаст `.venv` и установит зависимости.
+3. Запустите `install_windows.bat`. Если Python отсутствует, скрипт установит Python 3.13 через WinGet, затем создаст `.venv` и установит зависимости.
 4. Запустите `start_windows.bat`.
 5. Откройте <http://127.0.0.1:8501>, если браузер не открылся автоматически.
 
@@ -42,7 +42,7 @@
 
 ### macOS
 
-Откройте Terminal в папке проекта и выполните:
+Откройте Terminal в папке проекта и выполните. Если Python отсутствует и установлен Homebrew, скрипт автоматически установит Python 3.13:
 
 ```bash
 bash install_macos.command
@@ -63,8 +63,8 @@ Windows:
 
 ```powershell
 python -m venv .venv
-.venv\Scripts\python.exe -m pip install --upgrade pip
-.venv\Scripts\python.exe -m pip install -r requirements.txt
+.venv\Scripts\python.exe -m pip install --upgrade pip setuptools wheel
+.venv\Scripts\python.exe -m pip install --only-binary=pyarrow -r requirements.txt
 .venv\Scripts\python.exe -m streamlit run app.py
 ```
 
@@ -72,7 +72,8 @@ macOS и Linux:
 
 ```bash
 python3 -m venv .venv
-.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python -m pip install --upgrade pip setuptools wheel
+.venv/bin/python -m pip install --only-binary=pyarrow -r requirements.txt
 .venv/bin/python -m streamlit run app.py
 ```
 
@@ -178,7 +179,11 @@ projects/
 
 ### Python не найден
 
-Установите Python 3.11 или новее с [python.org](https://www.python.org/downloads/). На Windows включите **Add Python to PATH**.
+Установите Python 3.11-3.14 с [python.org](https://www.python.org/downloads/). На Windows включите **Add Python to PATH**. Рекомендуется Python 3.13. Если Python отсутствует, `install_windows.bat` установит его через WinGet, а `install_macos.command` — через Homebrew.
+
+### Ошибка `Failed building wheel for pyarrow`
+
+Эта ошибка возникала на Python 3.14 со старой версией Streamlit, которая ограничивала PyArrow версией без готового пакета для Python 3.14. Обновите проект из GitHub и повторно запустите `install_windows.bat`. Установщик обновит `pip` и загрузит готовый пакет PyArrow без локальной сборки через CMake.
 
 ### APIConnectionError или WinError 10013
 
@@ -233,14 +238,16 @@ Windows:
 
 ```powershell
 python -m venv .venv
-.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+.venv\Scripts\python.exe -m pip install --upgrade pip setuptools wheel
+.venv\Scripts\python.exe -m pip install --only-binary=pyarrow -r requirements-dev.txt
 ```
 
 macOS и Linux:
 
 ```bash
 python3 -m venv .venv
-.venv/bin/python -m pip install -r requirements-dev.txt
+.venv/bin/python -m pip install --upgrade pip setuptools wheel
+.venv/bin/python -m pip install --only-binary=pyarrow -r requirements-dev.txt
 ```
 
 ### Проверки
