@@ -1,0 +1,38 @@
+[global]
+# Saved drafts restore widget state together with their original defaults.
+disableWidgetStateDuplicationWarning = true
+
+[server]
+headless = true
+address = "127.0.0.1"
+maxUploadSize = 50
+
+[client]
+toolbarMode = "minimal"
+
+[theme]
+base = "light"
+primaryColor = "#2563EB"
+backgroundColor = "#FFFFFF"
+secondaryBackgroundColor = "#F5F7FA"
+textColor = "#172033"
+font = "'Segoe UI', sans-serif"
+headingFont = "'Segoe UI', sans-serif"
+baseFontSize = 16
+baseFontWeight = 400
+headingFontSizes = ["2.5rem", "2rem", "1.55rem", "1.25rem"]
+headingFontWeights = [700, 700, 600, 600]
+baseRadius = "0.65rem"
+buttonRadius = "0.55rem"
+borderColor = "#DCE3ED"
+showWidgetBorder = true
+
+[theme.sidebar]
+primaryColor = "#2563EB"
+backgroundColor = "#F5F7FA"
+secondaryBackgroundColor = "#FFFFFF"
+textColor = "#172033"
+borderColor = "#DCE3ED"
+baseRadius = "0.65rem"
+buttonRadius = "0.55rem"
+showWidgetBorder = true

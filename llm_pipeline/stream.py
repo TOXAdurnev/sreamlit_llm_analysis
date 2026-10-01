@@ -27,12 +27,16 @@ def _load_progress(p: Path) -> dict:
     return {"chunks_done": 0, "rows_written": 0}
 
 
-def _save_progress(p: Path, chunks_done: int, rows_written: int):
-    p.write_text(json.dumps({"chunks_done": chunks_done, "rows_written": rows_written}),
-                 encoding="utf-8")
+def _save_progress(p: Path, chunks_done: int, rows_written: int, totals: dict):
+    """Persist enough state to resume with a correct cumulative summary."""
+    payload = {"chunks_done": chunks_done, "rows_written": rows_written,
+               "totals": totals}
+    temporary = p.with_suffix(p.suffix + ".tmp")
+    temporary.write_text(json.dumps(payload), encoding="utf-8")
+    temporary.replace(p)
 
 
-def run_streaming(model_cfg, prompt_cfg) -> dict:
+def run_streaming(model_cfg, prompt_cfg, progress=None) -> dict:
     """Потоковый прогон профиля над большим CSV. Возвращает сводку (не DataFrame)."""
     import pandas as pd
 
@@ -48,30 +52,65 @@ def run_streaming(model_cfg, prompt_cfg) -> dict:
     prog = _load_progress(prog_path)
     chunks_done, rows_written = prog["chunks_done"], prog["rows_written"]
 
-    runner = PipelineRunner(model_cfg, prompt_cfg)
+    completed = rows_written
+    resumed_in_chunk = 0
+    total = model_cfg.input.limit if model_cfg.input.limit > 0 else 0
+    def on_chunk_progress(done, _total):
+        if progress is not None:
+            progress(completed + resumed_in_chunk + done, total)
+
+    runner = PipelineRunner(model_cfg, prompt_cfg, progress=on_chunk_progress)
 
     # resume: множество уже посчитанных id (ok) — одноразовый скан чекпойнта
     done_ids: set[str] = set()
-    if chunks_done > 0:
+    if runner._ckpt_path.exists():
         for rec in runner._iter_ckpt():
             if rec.get("_status") == "ok":
                 done_ids.add(str(rec.get("_id")))
+    if chunks_done or done_ids:
         print(f"[resume] пропускаю {chunks_done} готовых чанков; посчитано строк: {len(done_ids)}")
 
     columns = None
     preflighted = False
     totals = {"rows": 0, "ok": 0, "err": 0, "tokens": 0, "cost": 0.0}
+    saved_totals = prog.get("totals")
+    if isinstance(saved_totals, dict):
+        for key in totals:
+            if key in saved_totals:
+                totals[key] = saved_totals[key]
+    elif rows_written:
+        # Backward compatibility for runs created before cumulative totals were saved.
+        previous = Path(out_path)
+        if previous.is_file():
+            for old in pd.read_csv(previous, chunksize=model_cfg.chunk_size):
+                status = old.get("_status")
+                ok = int((status == "ok").sum()) if status is not None else 0
+                totals["rows"] += len(old)
+                totals["ok"] += ok
+                totals["err"] += len(old) - ok
+                for column, key in (("_total_tokens", "tokens"), ("_cost", "cost")):
+                    if column in old:
+                        totals[key] += float(pd.to_numeric(
+                            old[column], errors="coerce").fillna(0).sum())
+    if progress is not None and completed:
+        progress(completed, total)
 
     for idx, chunk in io_utils.iter_input_chunks(model_cfg):
-        if idx < chunks_done:
-            continue  # чанк уже записан в прошлом прогоне
+        chunk_start = idx * model_cfg.chunk_size
+        already_written = max(0, min(rows_written - chunk_start, len(chunk)))
+        if already_written >= len(chunk):
+            continue
+        pending_chunk = chunk.iloc[already_written:].copy()
 
         if columns is None:
             columns = io_utils.output_columns(chunk, prompt_cfg, model_cfg.n_samples)
 
-        chunk_ids = [str(x) for x in chunk["_id"].tolist()]
-        rows = {cid: chunk.iloc[i].to_dict() for i, cid in enumerate(chunk_ids)}
+        chunk_ids = [str(x) for x in pending_chunk["_id"].tolist()]
+        rows = {cid: pending_chunk.iloc[i].to_dict() for i, cid in enumerate(chunk_ids)}
         items = [(cid, rows[cid]) for cid in chunk_ids if cid not in done_ids]
+        resumed_in_chunk = len(chunk_ids) - len(items)
+        if progress is not None and resumed_in_chunk:
+            progress(completed + resumed_in_chunk, total)
 
         recs = []
         if items:
@@ -80,8 +119,8 @@ def run_streaming(model_cfg, prompt_cfg) -> dict:
                 preflighted = True
             recs = runner.process_items(items, desc=f"чанк {idx}")
 
-        # собрать recs всего чанка: новые + (при resume) ранее посчитанные из чекпойнта
-        rec_by_id = {r["_id"]: r for r in recs}
+        # Собрать только ещё не записанный хвост чанка: новые ответы и checkpoint.
+        rec_by_id = {str(r["_id"]): r for r in recs}
         need = {cid for cid in chunk_ids if cid not in rec_by_id}
         if need:
             for rec in runner._iter_ckpt():
@@ -95,22 +134,25 @@ def run_streaming(model_cfg, prompt_cfg) -> dict:
         results_df = pd.DataFrame(
             [rec_by_id.get(cid, {"_id": cid, "_status": "error", "_error": "нет записи"})
              for cid in chunk_ids])
-        merged = io_utils.build_merged(chunk, results_df)
+        merged = io_utils.build_merged(pending_chunk, results_df)
 
-        # атомарно: сначала дописываем весь чанк, потом сдвигаем прогресс
+        # Сначала дописываем хвост, затем атомарно фиксируем число записанных строк.
         io_utils.append_csv(merged, out_path, columns, write_header=(rows_written == 0))
-        rows_written += len(chunk)
-        _save_progress(prog_path, idx + 1, rows_written)
-
+        written_now = len(pending_chunk)
+        rows_written += written_now
+        completed += written_now
+        resumed_in_chunk = 0
         st = results_df.get("_status")
         ok = int((st == "ok").sum()) if st is not None else 0
-        totals["rows"] += len(chunk)
+        totals["rows"] += written_now
         totals["ok"] += ok
-        totals["err"] += len(chunk) - ok
+        totals["err"] += written_now - ok
         for col, key in (("_total_tokens", "tokens"), ("_cost", "cost")):
             if col in results_df.columns:
                 totals[key] += float(pd.to_numeric(results_df[col], errors="coerce").fillna(0).sum())
-        print(f"  чанк {idx}: строк {len(chunk)} | всего {totals['rows']} "
+        completed_chunks = rows_written // model_cfg.chunk_size
+        _save_progress(prog_path, completed_chunks, rows_written, totals)
+        print(f"  чанк {idx}: добавлено {written_now} | всего {totals['rows']} "
               f"| ok {totals['ok']} | ошибок {totals['err']} | токенов {int(totals['tokens'])}")
 
     summary = {"rows": totals["rows"], "ok": totals["ok"], "errors": totals["err"],

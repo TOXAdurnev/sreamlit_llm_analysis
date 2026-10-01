@@ -11,6 +11,18 @@ import pandas as pd
 from .config import ColumnSpec, ModelConfig, PromptConfig
 
 
+def text_similarity(left: object, right: object) -> float:
+    """Token-set similarity with a standard-library fallback for local installs."""
+    try:
+        from rapidfuzz import fuzz
+        return fuzz.token_set_ratio(str(left), str(right)) / 100
+    except ImportError:
+        from difflib import SequenceMatcher
+        a = " ".join(sorted(set(str(left).lower().split())))
+        b = " ".join(sorted(set(str(right).lower().split())))
+        return SequenceMatcher(None, a, b).ratio()
+
+
 def _series(df: pd.DataFrame, col: str) -> pd.Series:
     return df[col] if col in df.columns else pd.Series([np.nan] * len(df), index=df.index)
 
@@ -45,8 +57,7 @@ def evaluate_field(col: ColumnSpec, y_pred: pd.Series, y_true: pd.Series) -> dic
                 "corr": round(corr, 4) if corr == corr else None}
 
     # text
-    from rapidfuzz import fuzz
-    sims = [fuzz.token_set_ratio(str(a), str(b)) / 100 for a, b in zip(yt, yp)]
+    sims = [text_similarity(a, b) for a, b in zip(yt, yp)]
     exact = float((yt.astype(str).values == yp.astype(str).values).mean())
     return {**base, "exact_match": round(exact, 4), "fuzzy_mean": round(float(np.mean(sims)), 4)}
 

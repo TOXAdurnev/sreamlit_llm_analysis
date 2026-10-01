@@ -24,7 +24,7 @@ preflight: true
 structured_output: json_schema
 
 input:
-  file: data/input/tickets.csv
+  file: input.csv
   sheet: 0
   id_field: id
   input_fields: [ticket_text]
@@ -39,7 +39,7 @@ pricing:
   output_per_1k: 0.0006
 
 output:
-  dir: data/output
+  dir: output
   results_file: results.csv
   checkpoint_file: checkpoint.jsonl
   resume: true

@@ -54,7 +54,7 @@ def build_messages(
             if f not in used:
                 used.append(f)
 
-    system = header.format(inputs=render_inputs(row, used))
+    system = header.replace("{inputs}", render_inputs(row, used))
 
     parts = ["Заполни поля анализа:"]
     for i, c in enumerate(llm_columns, 1):
@@ -90,7 +90,7 @@ def build_pack_messages(
                 used.append(f)
 
     blocks = [f"[Строка {rid}]\n{render_inputs(row, used)}" for rid, row in numbered_rows]
-    system = header.format(inputs="\n\n".join(blocks))
+    system = header.replace("{inputs}", "\n\n".join(blocks))
 
     n = len(numbered_rows)
     parts = [f"Выше {n} строк (пронумерованы [Строка 1..{n}]). Обработай КАЖДУЮ независимо.",

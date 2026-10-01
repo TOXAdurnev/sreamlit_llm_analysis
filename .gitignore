@@ -1,18 +1,36 @@
-.env
-.claude/settings.local.json
+# Python environments and caches
 .venv/
+venv/
 __pycache__/
-*.pyc
-.ipynb_checkpoints/
+*.py[cod]
+.pytest_cache/
+.coverage
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+build/
+dist/
+*.egg-info/
 
-# Демо/входные данные — генерируются scripts/generate_demo_data.py, в репозиторий не кладём
-data/input/*.csv
-data/input/*.xlsx
-!data/input/.gitkeep
+# Local settings and secrets
+.env
+.env.*
+!.env.example
+.streamlit/secrets.toml
+.claude/
 
-# Результаты прогона (но папку оставляем)
-data/output/*
-!data/output/.gitkeep
-
-# Журнал прогонов (eval-платформа) — снимки конфигов + метрики
+# User data and generated results
+projects/
+output/
 runs/
+data/web_runs/
+
+# Editors and operating systems
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.log
+
+# Notebook artifacts
+.ipynb_checkpoints/

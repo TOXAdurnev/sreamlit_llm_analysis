@@ -1,0 +1,17 @@
+.git
+.venv
+venv
+.env
+.streamlit/secrets.toml
+__pycache__
+*.pyc
+.pytest_cache
+.coverage
+htmlcov
+projects
+tests
+install_windows.bat
+start_windows.bat
+install_macos.command
+start_macos.command
+*.log

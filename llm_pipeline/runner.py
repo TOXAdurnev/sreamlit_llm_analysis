@@ -105,13 +105,21 @@ def _result_status(rec):
     return None, None
 
 
-def parallel_map(items, fn, workers: int, desc: str = "") -> list:
+def parallel_map(items, fn, workers: int, desc: str = "", progress=None) -> list:
     results = [None] * len(items)
     if not items:
         return results
 
     counts = {"ok": 0, "err": 0}
     last_err = {"msg": ""}
+    completed = 0
+    total_rows = sum(len(item) if isinstance(item, list) else 1 for item in items)
+
+    def _advance(item, record):
+        nonlocal completed
+        completed += len(item) if isinstance(item, list) else 1
+        if progress is not None:
+            progress(completed, total_rows)
 
     def _postfix(rec):
         status, error = _result_status(rec)
@@ -131,6 +139,7 @@ def parallel_map(items, fn, workers: int, desc: str = "") -> list:
                 results[i] = fn(it)
                 pbar.set_postfix(_postfix(results[i]), refresh=False)
                 pbar.update(1)
+                _advance(it, results[i])
         else:
             with ThreadPoolExecutor(max_workers=workers) as ex:
                 fut_to_idx = {ex.submit(fn, it): i for i, it in enumerate(items)}
@@ -138,6 +147,7 @@ def parallel_map(items, fn, workers: int, desc: str = "") -> list:
                     results[fut_to_idx[fut]] = fut.result()
                     pbar.set_postfix(_postfix(results[fut_to_idx[fut]]), refresh=False)
                     pbar.update(1)
+                    _advance(items[fut_to_idx[fut]], results[fut_to_idx[fut]])
     finally:
         pbar.close()
     return results
@@ -163,9 +173,10 @@ def compute_regex_columns(regex_columns: list[ColumnSpec], row: dict) -> dict:
 # ---------- оркестратор ----------
 
 class PipelineRunner:
-    def __init__(self, model_cfg: ModelConfig, prompt_cfg: PromptConfig):
+    def __init__(self, model_cfg: ModelConfig, prompt_cfg: PromptConfig, progress=None):
         self.mc = model_cfg
         self.pc = prompt_cfg
+        self.progress = progress
         self.client = LLMClient(
             provider=model_cfg.provider, api_key=model_cfg.api_key,
             base_url=model_cfg.base_url, timeout=model_cfg.timeout,
@@ -347,9 +358,11 @@ class PipelineRunner:
             print("[!] pack_size>1 несовместим с n_samples>1 — пакет отключён, идём построчно.")
             ps = 1  # pack несовместим с self-consistency
         if ps <= 1 or not self.pc.llm_columns:
-            return parallel_map(items, self._process_row, self.mc.workers, desc=desc)
+            return parallel_map(items, self._process_row, self.mc.workers, desc=desc,
+                                progress=self.progress)
         packs = [items[i:i + ps] for i in range(0, len(items), ps)]
-        pack_recs = parallel_map(packs, self._process_pack, self.mc.workers, desc=desc)
+        pack_recs = parallel_map(packs, self._process_pack, self.mc.workers, desc=desc,
+                                 progress=self.progress)
         return [r for pack in pack_recs for r in pack]
 
     # ----- префлайт -----
@@ -373,8 +386,7 @@ class PipelineRunner:
                 f"  причина : {type(exc).__name__}: {exc}\n"
                 f"  base_url: {self.mc.base_url or 'дефолт api.openai.com'}\n"
                 f"  model   : {self.mc.model}\n"
-                "  Проверь .env (OPENAI_BASE_URL / OPENAI_API_KEY) и имя модели. "
-                "Детали: python scripts/check_api.py"
+                "  Проверь API-ключ, Base URL и имя модели в интерфейсе."
             ) from exc
 
     def _report_errors(self, df):
@@ -391,14 +403,26 @@ class PipelineRunner:
     # ----- запуск -----
     def run(self, df):
         done = self._load_done_ids()
+        input_ids = {str(value) for value in df["_id"].tolist()}
+        done_in_input = done & input_ids
         items = [(str(r["_id"]), r.to_dict()) for _, r in df.iterrows()
-                 if str(r["_id"]) not in done]
-        if done:
-            print(f"[resume] пропущено уже посчитанных: {len(done)}")
-        if items:
-            self._preflight()
-            self.process_items(items, desc="LLM-анализ")
+                 if str(r["_id"]) not in done_in_input]
+        if done_in_input:
+            print(f"[resume] пропущено уже посчитанных: {len(done_in_input)}")
+        original_progress = self.progress
+        if original_progress is not None and done_in_input:
+            original_progress(len(done_in_input), len(df))
+            self.progress = lambda completed, _total: original_progress(
+                min(len(done_in_input) + completed, len(df)), len(df))
+        try:
+            if items:
+                self._preflight()
+                self.process_items(items, desc="LLM-анализ")
+        finally:
+            self.progress = original_progress
         result = self._collect()
+        if not result.empty and "_id" in result:
+            result = result[result["_id"].astype(str).isin(input_ids)].copy()
         self._report_errors(result)
         return result
 

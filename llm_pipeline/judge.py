@@ -52,7 +52,7 @@ def map_verdict(scores: list[float], jc: JudgeConfig) -> str:
 
 
 _SYSTEM = (
-    "Ты — старший аудитор качества контакт-центра. Тебе дан фрагмент исходных данных, "
+    "Ты — независимый аудитор качества анализа таблицы. Тебе даны исходные данные, "
     "результат анализа другой LLM и (опционально) эталон. Оцени качество анализа строго "
     "и объективно по каждому критерию (балл 1-5) и дай общий вердикт."
 )
@@ -121,12 +121,13 @@ class Judge:
                 rec["judge_overall_verdict"] = map_verdict(scores, self.jc)
         return rec
 
-    def run(self, input_df, results_df):
+    def run(self, input_df, results_df, progress=None):
         import pandas as pd
         if not self.jc.enabled:
             return pd.DataFrame()
         in_by_id = {str(r["_id"]): r.to_dict() for _, r in input_df.iterrows()}
         items = [(str(rr["_id"]), in_by_id.get(str(rr["_id"]), {}), rr.to_dict())
                  for _, rr in results_df.iterrows() if rr.get("_status") == "ok"]
-        recs = parallel_map(items, self._process, self.mc.workers, desc="Судья")
+        recs = parallel_map(items, self._process, self.mc.workers, desc="Судья",
+                            progress=progress)
         return pd.DataFrame(recs)

@@ -23,7 +23,7 @@ class InputConfig(BaseModel):
 
 
 class OutputConfig(BaseModel):
-    dir: str = "data/output"
+    dir: str = "output"
     results_file: str = "results.xlsx"
     checkpoint_file: str = "checkpoint.jsonl"
     resume: bool = True
@@ -203,8 +203,8 @@ def load_configs(configs_dir="configs/default"):
     )
 
 
-def load_profile(name="default", configs_base="configs", output_base="data/output"):
-    """Загрузить профиль configs/<name>/ и направить выход в data/output/<name>/.
+def load_profile(name="default", configs_base="configs", output_base="output"):
+    """Загрузить профиль configs/<name>/ и направить выход в output/<name>/.
 
     Профиль = полный набор model.yaml/prompt.yaml/judge.yaml. Для нового —
     скопируй папку: configs/default → configs/<name> и поменяй промпты.

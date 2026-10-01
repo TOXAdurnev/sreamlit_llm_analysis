@@ -38,9 +38,8 @@ preflight: true         # проверить связь одним запрос�
 structured_output: json_schema
 
 # --- Входные данные ---
-# Демо-файл не лежит в репозитории — сгенерируй: python scripts/generate_demo_data.py
 input:
-  file: data/input/calls.csv
+  file: input.csv
   sheet: 0
   id_field: id                 # ключ для джойна; 'auto' = сгенерировать _row_id; список = составной ключ
   input_fields: [dialogue_text] # какие колонки уходят в LLM
@@ -60,7 +59,7 @@ pricing:
 
 # --- Куда сохранять (§4) ---
 output:
-  dir: data/output
+  dir: output
   results_file: results.xlsx
   checkpoint_file: checkpoint.jsonl
   resume: true            # пропускать уже посчитанные id при перезапуске

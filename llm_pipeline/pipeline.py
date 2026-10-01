@@ -20,7 +20,7 @@ from .runner import PipelineRunner
 from .stream import run_streaming
 
 
-def run_pipeline(model_cfg, prompt_cfg) -> dict:
+def run_pipeline(model_cfg, prompt_cfg, progress=None) -> dict:
     """Прогон профиля с авто-выбором режима из конфига.
 
     Возвращает dict:
@@ -33,7 +33,7 @@ def run_pipeline(model_cfg, prompt_cfg) -> dict:
     if model_cfg.chunked:
         print(f"[режим] чанк-стриминг: chunk_size={model_cfg.chunk_size}, "
               f"pack_size={model_cfg.effective_pack_size}")
-        summary = run_streaming(model_cfg, prompt_cfg)
+        summary = run_streaming(model_cfg, prompt_cfg, progress=progress)
         return {"mode": "chunk", "output": summary["output"], "summary": summary,
                 "df": None, "input_df": None, "results_df": None}
 
@@ -41,7 +41,7 @@ def run_pipeline(model_cfg, prompt_cfg) -> dict:
     print(f"[режим] весь файл: pack_size={ps}"
           + (" (батчи)" if ps > 1 else " (1 строка = 1 запрос)"))
     df = io_utils.read_input(model_cfg)
-    runner = PipelineRunner(model_cfg, prompt_cfg)
+    runner = PipelineRunner(model_cfg, prompt_cfg, progress=progress)
     results = runner.run(df)
     merged = io_utils.build_merged(df, results)
     path = io_utils.save_results(merged, model_cfg.output)
