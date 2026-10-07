@@ -12,6 +12,10 @@ from pathlib import Path
 import streamlit as st
 import pandas as pd
 
+from analysis_jobs import (
+    analysis_job_error, analysis_job_result, analysis_job_snapshot,
+    forget_analysis_job, request_analysis_stop, start_analysis_job,
+)
 from llm_pipeline.config import JudgeConfig, ModelConfig, PromptConfig
 from web_service import (
     UserProject, blank_project, bundle_filename, export_project, import_project,
@@ -24,7 +28,7 @@ from web_service import (
     generate_task_from_sample, judge_sample, judge_histogram,
     calculate_metrics, METRIC_OPTIONS, save_assessment, load_assessment,
     JUDGE_PRESETS, generate_judge_from_sample, judge_result_sample, save_judge_combined,
-    run_workspace, resumable_run,
+    run_workspace, resumable_run, resumable_rows,
 )
 
 
@@ -154,6 +158,39 @@ def reusable_analysis_rows(previous_project: UserProject | None,
     completed = int(previous_result.costs.get("rows", 0) or 0)
     return max(0, min(completed, int(planned_rows)))
 
+def make_analysis_worker(*, project: UserProject, analysis_project: UserProject,
+                         api_key: str, project_id: str, resume_path: Path,
+                         previous_project: UserProject | None, previous_result,
+                         source_path: str):
+    """Bind one immutable launch context for a background worker."""
+    def worker(progress_callback, cancelled_callback):
+        result = run_project(
+            analysis_project, api_key=api_key,
+            progress=progress_callback, cancelled=cancelled_callback,
+            resume_dir=resume_path,
+            previous_project=previous_project,
+            previous_result=previous_result,
+        )
+        saved_id = project_id
+        save_warning = ""
+        try:
+            saved_id = save_project(project, result, project_id=project_id)
+        except Exception as exc:
+            save_warning = (
+                f"Анализ завершён, но проект не сохранился на диск: {exc}. "
+                "Скачайте результат ниже."
+            )
+        return {
+            "project": project,
+            "result": result,
+            "project_id": saved_id,
+            "save_warning": save_warning,
+            "source_path": source_path,
+        }
+
+    return worker
+
+
 def reset_draft(project: UserProject, workspace_state: str = "new"):
     st.session_state["draft"] = project
     st.session_state["revision"] += 1
@@ -177,6 +214,9 @@ def autosave_fingerprint(widgets: dict, filename: str, data: bytes | Path) -> st
 
 
 def autosave(base: UserProject, filename: str, data: bytes | Path):
+    running = analysis_job_snapshot(st.session_state.get("analysis_job_id"))
+    if running and running["status"] in {"queued", "running", "stopping"}:
+        return
     widgets = {key: value for key, value in st.session_state.items()
                if key.startswith("cfg_") and (f"_{rev}_" in key or key.endswith(f"_{rev}"))}
     if not (data or st.session_state.get("project_id") or
@@ -240,6 +280,10 @@ if st.session_state.pop("clear_key", False):
 
 draft: UserProject = st.session_state["draft"]
 rev = st.session_state["revision"]
+initial_job_snapshot = analysis_job_snapshot(st.session_state.get("analysis_job_id"))
+analysis_busy = bool(initial_job_snapshot and initial_job_snapshot["status"] in {
+    "queued", "running", "stopping",
+})
 if pending_source := st.session_state.pop("pending_local_source", None):
     if pending_source["revision"] == rev:
         st.session_state[f"cfg_local_csv_{rev}"] = pending_source["path"]
@@ -312,7 +356,7 @@ with st.sidebar:
         selected_id = st.selectbox(
             "Сохранённые проекты", list(saved_by_id),
             format_func=lambda item_id: saved_project_label(saved_by_id[item_id]))
-        if st.button("Открыть сохранённый проект"):
+        if st.button("Открыть сохранённый проект", disabled=analysis_busy):
             try:
                 open_local_project(selected_id)
                 st.rerun()
@@ -323,15 +367,17 @@ with st.sidebar:
             st.caption("У проекта есть автосохранённые изменения. При открытии будет восстановлен черновик.")
     else:
         st.caption("Сохранённых проектов пока нет.")
-    if st.button("Создать новый проект"):
+    if st.button("Создать новый проект", disabled=analysis_busy):
         reset_draft(blank_project())
         st.rerun()
+    if analysis_busy:
+        st.info("Идёт анализ. Остановите или дождитесь его завершения перед сменой проекта.")
     st.caption("Проекты находятся на этом компьютере. API-ключ в них не записывается.")
     st.caption(f"Хранилище: {PROJECTS_DIR}")
     with st.expander("Импорт ZIP и шаблоны"):
         imported = st.file_uploader("Архив проекта ZIP (до 50 МБ)", type=["zip"],
                                     key=f"bundle_{rev}")
-        if st.button("Загрузить проект", disabled=imported is None):
+        if st.button("Загрузить проект", disabled=imported is None or analysis_busy):
             try:
                 reset_draft(import_project(imported.getvalue()))
                 st.rerun()
@@ -339,7 +385,7 @@ with st.sidebar:
                 st.error(f"Не удалось открыть проект: {exc}")
         templates = ["Пустой проект"] + list_profiles()
         template = st.selectbox("Начать с шаблона", templates)
-        if st.button("Применить шаблон"):
+        if st.button("Применить шаблон", disabled=analysis_busy):
             reset_draft(blank_project() if template == "Пустой проект" else template_project(template))
             st.rerun()
         st.caption("После импорта введите API-ключ перед запуском.")
@@ -1137,11 +1183,30 @@ with steps[3]:
     st.divider()
     st.caption("Конфиги и последний результат сохраняются в projects/. Для большого локального CSV сохраняется ссылка на исходный файл без создания копии. API-ключ используется только при запуске.")
     active_project_id = st.session_state.get("project_id")
+    analysis_job_id = st.session_state.get("analysis_job_id")
+    if not analysis_job_id and active_project_id:
+        existing_job = analysis_job_snapshot(active_project_id)
+        if existing_job is not None:
+            analysis_job_id = active_project_id
+            st.session_state["analysis_job_id"] = active_project_id
+    job_snapshot = analysis_job_snapshot(analysis_job_id)
+    job_active = bool(job_snapshot and job_snapshot["status"] in {
+        "queued", "running", "stopping",
+    })
+
     if active_project_id and resumable_run(current_project, active_project_id):
-        st.info("Найдены готовые строки совместимого запуска. Анализ продолжится с первой необработанной строки.")
+        checkpoint_rows = resumable_rows(current_project, active_project_id)
+        suffix = (f": готово {checkpoint_rows} строк"
+                  if checkpoint_rows else "")
+        st.info(
+            "Найден совместимый незавершённый запуск"
+            f"{suffix}. После запуска анализ продолжится с первой необработанной строки."
+        )
+
     local_col, save_col, run_col = st.columns(3)
     with local_col:
-        if st.button("Сохранить проект локально", width="stretch"):
+        if st.button("Сохранить проект локально", width="stretch",
+                     disabled=job_active):
             try:
                 project = build_project()
                 last_result = st.session_state.get("last_result")
@@ -1167,15 +1232,17 @@ with steps[3]:
                 st.error(f"Не удалось сохранить проект: {exc}")
     with save_col:
         if st.button("Подготовить ZIP проекта", width="stretch",
-                     disabled=isinstance(data, Path)):
+                     disabled=isinstance(data, Path) or job_active):
             try:
                 project = build_project()
-                st.session_state["project_archive"] = (bundle_filename(project.name), export_project(project), project)
+                st.session_state["project_archive"] = (
+                    bundle_filename(project.name), export_project(project), project)
                 st.success("Архив подготовлен. Скачайте его ниже.")
             except Exception as exc:
                 st.error(f"Проверьте настройки проекта: {exc}")
     with run_col:
         if st.button("Запустить анализ", type="primary", width="stretch",
+                     disabled=job_active,
                      on_click=keep_tab, args=(TAB_NAMES[3],)):
             try:
                 project = build_project()
@@ -1191,57 +1258,123 @@ with steps[3]:
                     project_id = save_project(project)
                     st.session_state["project_id"] = project_id
                 resume_path = run_workspace(project_id)
-                run_overview = cached_input_overview(data, filename, sheet,
-                                                       file_signature(data))
+                run_overview = cached_input_overview(
+                    data, filename, sheet, file_signature(data))
                 total_rows = run_overview["rows"]
-                planned = (int(limit) if int(limit) and not run_overview.get("rows_exact", True)
-                           else min(total_rows, int(limit)) if int(limit) else total_rows)
-                ready = reusable_analysis_rows(
-                    previous_project, extendable_result, project, planned)
-                bar = st.progress(
-                    min(ready / max(planned, 1), 1.0),
-                    text=f"Анализ: {ready} из {planned} строк")
-                def analysis_progress(done, _total):
-                    bar.progress(min(done / max(planned, 1), 1.0),
-                                 text=f"Анализ: {done} из {planned} строк")
-                with st.spinner("Анализ выполняется. Дождитесь результата."):
-                    result = run_project(
-                        analysis_project, api_key=api_key,
-                        progress=analysis_progress, resume_dir=resume_path,
-                        previous_project=previous_project if extendable_result else None,
-                        previous_result=extendable_result)
-                bar.progress(0.99, text="Анализ завершён. Сохраняем результат...")
-                st.session_state["last_result"] = result
-                st.session_state["last_project"] = project
-                st.session_state["result_archive"] = (
-                    bundle_filename(project.name), export_project(project, result)
-                ) if not isinstance(project.data, Path) and not result.output_path else None
-                try:
-                    st.session_state["project_id"] = save_project(
-                        project, result, project_id=project_id)
-                    if isinstance(project.data, Path) and str(project.data) != local_csv.strip():
-                        st.session_state["pending_local_source"] = {
-                            "revision": rev, "path": str(project.data),
-                        }
-                    st.session_state["workspace_state"] = "saved"
-                    st.session_state["seed_autosave_fingerprint"] = True
-                    st.session_state["project_notice"] = (
-                        f"Анализ завершён: обработано {result.costs.get('rows', 0)} строк. "
-                        "Результат сохранён локально."
-                    )
-                except Exception as exc:
-                    st.session_state["project_warning"] = (
-                        f"Анализ завершён, но проект не сохранился на диск: {exc}. "
-                        "Скачайте ZIP с результатами ниже."
-                    )
+                planned = (
+                    int(limit)
+                    if int(limit) and not run_overview.get("rows_exact", True)
+                    else min(total_rows, int(limit)) if int(limit) else total_rows
+                )
+                source_path = local_csv.strip().strip('"')
+
+                background_analysis = make_analysis_worker(
+                    project=project,
+                    analysis_project=analysis_project,
+                    api_key=api_key,
+                    project_id=project_id,
+                    resume_path=resume_path,
+                    previous_project=previous_project if extendable_result else None,
+                    previous_result=extendable_result,
+                    source_path=source_path,
+                )
+                start_analysis_job(project_id, background_analysis, planned)
+                st.session_state["analysis_job_id"] = project_id
                 st.session_state["active_tab"] = TAB_NAMES[3]
-                bar.progress(1.0, text=f"Готово: {result.costs.get('rows', 0)} строк")
                 st.rerun()
             except ValueError as exc:
                 st.error(f"Проверьте настройки проекта: {exc}")
             except Exception as exc:
                 st.error(connection_error_message(exc) or
-                         "Анализ не завершился. Проверьте настройки и журнал сервера.")
+                         f"Не удалось запустить анализ: {type(exc).__name__}: {exc}")
+
+    monitor_job_id = st.session_state.get("analysis_job_id")
+    monitor_snapshot = analysis_job_snapshot(monitor_job_id)
+    monitor_active = bool(monitor_snapshot and monitor_snapshot["status"] in {
+        "queued", "running", "stopping",
+    })
+
+    @st.fragment(run_every=0.5 if monitor_active else None)
+    def analysis_monitor():
+        job_id = st.session_state.get("analysis_job_id")
+        snapshot = analysis_job_snapshot(job_id)
+        if snapshot is None:
+            return
+        status = snapshot["status"]
+        done = int(snapshot["completed"])
+        total = max(int(snapshot["total"]), 1)
+        if status in {"queued", "running", "stopping"}:
+            label = (f"Анализ: {done} из {total} строк"
+                     if status != "stopping"
+                     else f"Останавливаем после текущих запросов: готово {done} из {total}")
+            st.progress(min(done / total, 1.0), text=label)
+            if status == "stopping":
+                st.info("Новые запросы не запускаются. Ожидаем завершения уже отправленных запросов.")
+            if st.button("Остановить анализ", type="primary", width="stretch",
+                         disabled=status == "stopping", key="stop_analysis_job"):
+                request_analysis_stop(job_id)
+                st.rerun(scope="fragment")
+            return
+
+        if status == "completed":
+            payload = analysis_job_result(job_id)
+            if payload is None:
+                st.error("Анализ завершился без результата.")
+                return
+            project = payload["project"]
+            result = payload["result"]
+            st.session_state["last_result"] = result
+            st.session_state["last_project"] = project
+            st.session_state["project_id"] = payload["project_id"]
+            st.session_state["result_archive"] = (
+                bundle_filename(project.name), export_project(project, result)
+            ) if not isinstance(project.data, Path) and not result.output_path else None
+            if (isinstance(project.data, Path)
+                    and str(project.data) != payload["source_path"]):
+                st.session_state["pending_local_source"] = {
+                    "revision": rev, "path": str(project.data),
+                }
+            st.session_state["workspace_state"] = "saved"
+            st.session_state["seed_autosave_fingerprint"] = True
+            st.session_state["project_notice"] = (
+                f"Анализ завершён: обработано {result.costs.get('rows', 0)} строк. "
+                "Результат сохранён локально."
+            )
+            if payload["save_warning"]:
+                st.session_state["project_warning"] = payload["save_warning"]
+            st.session_state["active_tab"] = TAB_NAMES[3]
+            st.session_state["analysis_job_id"] = None
+            forget_analysis_job(job_id)
+            st.rerun()
+
+        if status == "stopped":
+            ready = resumable_rows(current_project, job_id)
+            st.session_state["project_notice"] = (
+                f"Анализ остановлен. Сохранено готовых строк: {ready}. "
+                "Нажмите «Запустить анализ», чтобы продолжить."
+            )
+            st.session_state["active_tab"] = TAB_NAMES[3]
+            st.session_state["analysis_job_id"] = None
+            forget_analysis_job(job_id)
+            st.rerun()
+
+        if status == "failed":
+            error = analysis_job_error(job_id)
+            safe_message = connection_error_message(error) if error else None
+            if not safe_message:
+                detail = (f"{snapshot['error_type']}: {snapshot['error_message']}"
+                          if snapshot["error_type"] else "неизвестная ошибка")
+                secret = str(st.session_state.get("api_key", "") or "")
+                if secret:
+                    detail = detail.replace(secret, "[REDACTED]")
+                safe_message = f"Анализ не завершился: {detail}"
+            st.session_state["project_warning"] = safe_message
+            st.session_state["active_tab"] = TAB_NAMES[3]
+            st.session_state["analysis_job_id"] = None
+            forget_analysis_job(job_id)
+            st.rerun()
+
+    analysis_monitor()
 
     project_archive = st.session_state.get("project_archive")
     if project_archive and current_project == project_archive[2]:

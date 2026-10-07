@@ -10,7 +10,7 @@ import json
 from pathlib import Path
 
 from . import io_utils
-from .runner import PipelineRunner
+from .runner import AnalysisCancelled, PipelineRunner
 
 
 def _progress_path(output_cfg) -> Path:
@@ -36,7 +36,7 @@ def _save_progress(p: Path, chunks_done: int, rows_written: int, totals: dict):
     temporary.replace(p)
 
 
-def run_streaming(model_cfg, prompt_cfg, progress=None) -> dict:
+def run_streaming(model_cfg, prompt_cfg, progress=None, cancelled=None) -> dict:
     """Потоковый прогон профиля над большим CSV. Возвращает сводку (не DataFrame)."""
     import pandas as pd
 
@@ -59,7 +59,8 @@ def run_streaming(model_cfg, prompt_cfg, progress=None) -> dict:
         if progress is not None:
             progress(completed + resumed_in_chunk + done, total)
 
-    runner = PipelineRunner(model_cfg, prompt_cfg, progress=on_chunk_progress)
+    runner = PipelineRunner(model_cfg, prompt_cfg, progress=on_chunk_progress,
+                            cancelled=cancelled)
 
     # resume: множество уже посчитанных id (ok) — одноразовый скан чекпойнта
     done_ids: set[str] = set()
@@ -96,6 +97,8 @@ def run_streaming(model_cfg, prompt_cfg, progress=None) -> dict:
         progress(completed, total)
 
     for idx, chunk in io_utils.iter_input_chunks(model_cfg):
+        if cancelled is not None and cancelled():
+            raise AnalysisCancelled("Анализ остановлен пользователем.")
         chunk_start = idx * model_cfg.chunk_size
         already_written = max(0, min(rows_written - chunk_start, len(chunk)))
         if already_written >= len(chunk):

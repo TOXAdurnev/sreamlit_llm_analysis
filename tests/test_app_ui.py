@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import unittest
 import tempfile
+import time
 from pathlib import Path
 from unittest.mock import patch
 
@@ -12,12 +13,24 @@ from streamlit.testing.v1 import AppTest
 from web_service import (
     blank_project, import_project, list_saved_projects, load_saved_project, save_project,
     load_draft_state, save_draft_state, save_assessment, load_assessment,
-    save_judge_combined, run_project,
+    save_judge_combined, run_project, resumable_rows,
 )
+from llm_pipeline.client import LLMClient
 from llm_pipeline.config import JudgeConfig, PromptConfig
 
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def wait_for_analysis(app: AppTest, timeout: float = 10.0) -> AppTest:
+    """Drive AppTest reruns until the background analysis is finalized."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not app.session_state.get("analysis_job_id"):
+            return app
+        time.sleep(0.05)
+        app.run()
+    raise AssertionError("background analysis did not finish in time")
 
 
 class StreamlitFlowTest(unittest.TestCase):
@@ -126,6 +139,7 @@ class StreamlitFlowTest(unittest.TestCase):
                 app.session_state["revision"] = 0
                 app.run()
                 next(b for b in app.button if b.label == "Запустить анализ").click().run()
+                wait_for_analysis(app)
                 next(s for s in app.selectbox if s.label == "Начать с готовой проверки").set_value(
                     "Настроить с ИИ").run()
                 self.assertEqual(app.session_state["active_tab"], "Судья")
@@ -159,6 +173,7 @@ class StreamlitFlowTest(unittest.TestCase):
                 app.run()
                 self.assertEqual(app.number_input(key="cfg_chunk_0").value, 5000)
                 next(b for b in app.button if b.label == "Запустить анализ").click().run()
+                wait_for_analysis(app)
                 self.assertEqual(len(app.exception), 0)
                 self.assertEqual(app.session_state["active_tab"], "Запуск")
                 self.assertEqual(app.session_state["last_result"].mode, "chunk")
@@ -253,6 +268,7 @@ class StreamlitFlowTest(unittest.TestCase):
                 app.run()
                 self.assertEqual(len(app.tabs), 6)
                 next(b for b in app.button if b.label == "Запустить анализ").click().run()
+                wait_for_analysis(app)
                 self.assertEqual(len(app.exception), 0)
                 next(s for s in app.selectbox if s.label == "Начать с готовой проверки").set_value(
                     "Точность и обоснованность").run()
@@ -333,6 +349,7 @@ class StreamlitFlowTest(unittest.TestCase):
                 self.assertEqual(second.session_state["draft"].name, "Постоянный проект")
                 self.assertEqual(second.session_state["draft"].data, project.data)
                 next(b for b in second.button if b.label == "Запустить анализ").click().run()
+                wait_for_analysis(second)
                 self.assertEqual(len(second.exception), 0)
                 third = AppTest.from_file(str(ROOT / "app.py"), default_timeout=15).run()
                 next(b for b in third.button if b.label == "Открыть сохранённый проект").click().run()
@@ -341,6 +358,46 @@ class StreamlitFlowTest(unittest.TestCase):
                 self.assertIsNotNone(third.session_state["result_archive"])
                 next(b for b in third.button if b.label == "Сохранить проект локально").click().run()
                 self.assertEqual(load_saved_project(third.session_state["project_id"], root)[1].costs["ok"], 1)
+
+    def test_running_analysis_can_be_stopped_and_left_resumable(self):
+        project = blank_project()
+        project.name = "Остановка"
+        project.filename = "data.csv"
+        project.data = ("text\n" + "\n".join(f"row-{i}" for i in range(100)) + "\n").encode()
+        project.model.input.input_fields = ["text"]
+        project.model.workers = 1
+        original_complete = LLMClient.complete
+
+        def slow_complete(client, *args, **kwargs):
+            time.sleep(0.03)
+            return original_complete(client, *args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "projects"
+            with patch("web_service.PROJECTS_DIR", root), \
+                 patch("web_service.save_draft_state", side_effect=lambda base, widgets, filename, data, project_id=None, revision=0:
+                       save_draft_state(base, widgets, filename, data, project_id, revision, root)), \
+                 patch("web_service.list_saved_projects", side_effect=lambda: list_saved_projects(root)), \
+                 patch("web_service.save_project", side_effect=lambda project, result=None, project_id=None:
+                       save_project(project, result, project_id, root)), \
+                 patch.object(LLMClient, "complete", slow_complete):
+                app = AppTest.from_file(str(ROOT / "app.py"), default_timeout=20)
+                app.session_state["draft"] = project
+                app.session_state["revision"] = 0
+                app.run()
+                next(b for b in app.button if b.label == "Запустить анализ").click().run()
+                self.assertTrue(any(b.label == "Остановить анализ" for b in app.button))
+                time.sleep(0.15)
+                next(b for b in app.button if b.label == "Остановить анализ").click().run()
+                wait_for_analysis(app)
+
+                project_id = app.session_state["project_id"]
+                ready = resumable_rows(project, project_id, root)
+                self.assertGreater(ready, 0)
+                self.assertLess(ready, 100)
+                self.assertFalse(app.session_state.get("analysis_job_id"))
+                self.assertTrue(any("Найден совместимый незавершённый запуск" in item.value
+                                    for item in app.info))
 
     def test_custom_project_can_run_and_offer_downloads(self):
         project = blank_project()
@@ -375,6 +432,7 @@ class StreamlitFlowTest(unittest.TestCase):
         with patch("web_service.save_project", side_effect=lambda project, result=None, project_id=None:
                    save_project(project, result, project_id, root)):
             run_button.click().run()
+            wait_for_analysis(app)
         persisted, persisted_result = load_saved_project(app.session_state["project_id"], root)
         self.assertEqual(persisted.prompt.columns[0].name, "custom_answer")
         self.assertEqual(persisted_result.costs["ok"], 2)

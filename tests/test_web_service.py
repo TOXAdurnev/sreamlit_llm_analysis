@@ -3,6 +3,8 @@ from __future__ import annotations
 import tempfile
 import copy
 import json
+import threading
+import time
 import unittest
 import zipfile
 from io import BytesIO
@@ -13,6 +15,7 @@ from types import SimpleNamespace
 import pandas as pd
 
 from llm_pipeline.client import LLMClient
+from llm_pipeline.runner import AnalysisCancelled
 from llm_pipeline.config import FewShotExample, PromptConfig
 from web_service import (
     blank_project, check_connection, connection_error_message, estimate_run, export_project, import_project, input_overview,
@@ -21,7 +24,7 @@ from web_service import (
     save_draft_state, save_project, validate_project, generate_task_from_sample,
     judge_sample, calculate_metrics, save_assessment, load_assessment,
     generate_judge_from_sample,
-    save_judge_combined, resumable_run, clear_run_workspace,
+    save_judge_combined, resumable_run, resumable_rows, clear_run_workspace,
 )
 
 
@@ -403,6 +406,47 @@ class WebServiceTest(unittest.TestCase):
             self.assertEqual(output["_id"].astype(str).nunique(), 6)
             clear_run_workspace(project_id, root)
             self.assertFalse(workspace.exists())
+
+    def test_cooperative_stop_preserves_checkpoint_and_resume_skips_ready_rows(self):
+        project = blank_project()
+        project.filename = "rows.csv"
+        project.data = ("text\n" + "\n".join(f"row-{i}" for i in range(40)) + "\n").encode()
+        project.model.input.input_fields = ["text"]
+        project.model.workers = 4
+        stop = threading.Event()
+        calls = []
+        original_complete = LLMClient.complete
+
+        def counted_complete(client, *args, **kwargs):
+            calls.append(1)
+            time.sleep(0.01)
+            return original_complete(client, *args, **kwargs)
+
+        def progress(done, _total):
+            if done >= 5:
+                stop.set()
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "projects"
+            project_id = "e" * 32
+            workspace = root / ".active-runs" / project_id
+            save_project(project, project_id=project_id, root=root)
+            with patch("web_service.PROJECTS_DIR", root), \
+                 patch.object(LLMClient, "complete", counted_complete):
+                with self.assertRaises(AnalysisCancelled):
+                    run_project(
+                        project, progress=progress, cancelled=stop.is_set,
+                        resume_dir=workspace,
+                    )
+                ready = resumable_rows(project, project_id, root)
+                self.assertGreaterEqual(ready, 5)
+                self.assertLess(ready, 40)
+                self.assertEqual(len(calls), ready)
+                resumed = run_project(project, resume_dir=workspace)
+
+            self.assertEqual(len(calls), 40)
+            self.assertEqual(resumed.costs["ok"], 40)
+            self.assertEqual(len(result_frame(resumed)), 40)
 
     def test_completed_full_run_extends_limit_without_repeating_prefix(self):
         project = blank_project()

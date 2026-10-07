@@ -549,6 +549,29 @@ def resumable_run(project: UserProject, project_id: str,
     ))
 
 
+def resumable_rows(project: UserProject, project_id: str,
+                   root: Path | None = None) -> int:
+    """Count successful checkpoint rows that a compatible run can reuse."""
+    if not resumable_run(project, project_id, root):
+        return 0
+    checkpoint = run_workspace(project_id, root) / "checkpoint.jsonl"
+    if not checkpoint.is_file():
+        return 0
+    done = set()
+    try:
+        with checkpoint.open(encoding="utf-8") as source:
+            for line in source:
+                try:
+                    record = json.loads(line)
+                except (TypeError, ValueError):
+                    continue
+                if record.get("_status") == "ok" and record.get("_id") is not None:
+                    done.add(str(record["_id"]))
+    except OSError:
+        return 0
+    return len(done)
+
+
 def clear_run_workspace(project_id: str, root: Path | None = None) -> None:
     work = run_workspace(project_id, root)
     if work.is_dir():
@@ -654,7 +677,7 @@ def _redact_file_secret(path: Path, secret: str | None) -> None:
 
 
 def run_project(project: UserProject, api_key: str = "", *, temp_parent: Path | None = None,
-                progress=None, resume_dir: Path | None = None,
+                progress=None, cancelled=None, resume_dir: Path | None = None,
                 previous_project: UserProject | None = None,
                 previous_result: RunResult | None = None) -> RunResult:
     """Process a project, optionally keeping checkpoints in a persistent workspace."""
@@ -694,7 +717,7 @@ def run_project(project: UserProject, api_key: str = "", *, temp_parent: Path | 
             mc.chunk_size = max(1, min(int(mc.chunk_size), safe_rows))
         if not external_csv and (not compatible or not input_path.is_file()):
             _write_input(project, input_path)
-        pipeline = lp.run_pipeline(mc, pc, progress=progress)
+        pipeline = lp.run_pipeline(mc, pc, progress=progress, cancelled=cancelled)
         judge_df = None
         if pipeline["mode"] == "full":
             if jc.enabled:
