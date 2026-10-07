@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from pathlib import Path
+import codecs
+import csv
 
 import pandas as pd
 
@@ -10,6 +12,23 @@ from .config import ModelConfig, OutputConfig
 
 def ensure_dir(path):
     Path(path).mkdir(parents=True, exist_ok=True)
+
+
+def csv_read_options(path) -> dict:
+    """Detect the delimiter and supported encoding from a bounded byte sample."""
+    with Path(path).open("rb") as source:
+        raw = source.read(8192)
+    try:
+        codecs.getincrementaldecoder("utf-8-sig")().decode(raw, final=False)
+        encoding = "utf-8-sig"
+    except UnicodeDecodeError:
+        encoding = "cp1251"
+    sample = raw.decode(encoding, errors="replace")
+    try:
+        separator = csv.Sniffer().sniff(sample, delimiters=",;\t").delimiter
+    except csv.Error:
+        separator = ","
+    return {"sep": separator, "encoding": encoding}
 
 
 def prepare_ids(df: pd.DataFrame, id_field) -> pd.DataFrame:
@@ -35,7 +54,7 @@ def read_input(model_cfg: ModelConfig) -> pd.DataFrame:
     if p.endswith((".xlsx", ".xls")):
         df = pd.read_excel(ic.file, sheet_name=ic.sheet)
     else:
-        df = pd.read_csv(ic.file)
+        df = pd.read_csv(ic.file, **csv_read_options(ic.file))
     if ic.limit and ic.limit > 0:
         df = df.head(ic.limit)
     # частая ловушка: в xlsx ячейка, начинающаяся с '=', читается как формула → NaN
@@ -57,7 +76,7 @@ def preview_input(model_cfg: ModelConfig, n: int = 5) -> pd.DataFrame:
     if p.endswith((".xlsx", ".xls")):
         df = pd.read_excel(ic.file, sheet_name=ic.sheet, nrows=n)
     else:
-        df = pd.read_csv(ic.file, nrows=n)
+        df = pd.read_csv(ic.file, nrows=n, **csv_read_options(ic.file))
     return prepare_ids(df, ic.id_field)
 
 
@@ -112,7 +131,8 @@ def iter_input_chunks(model_cfg: ModelConfig):
                          "Сохрани вход как CSV.")
     limit = ic.limit if ic.limit and ic.limit > 0 else None
     read, offset = 0, 0
-    for i, chunk in enumerate(pd.read_csv(ic.file, chunksize=model_cfg.chunk_size)):
+    for i, chunk in enumerate(pd.read_csv(
+            ic.file, chunksize=model_cfg.chunk_size, **csv_read_options(ic.file))):
         if limit is not None:
             if read >= limit:
                 break

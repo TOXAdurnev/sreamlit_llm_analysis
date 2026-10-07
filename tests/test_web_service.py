@@ -74,21 +74,28 @@ class WebServiceTest(unittest.TestCase):
                 self.assertIsInstance(restored.data, Path)
                 result = run_project(restored)
                 save_project(restored, result, project_id, root)
-                self.assertEqual(restored.data, root / project_id / "input.csv")
+                self.assertEqual(restored.data, source.resolve())
                 self.assertTrue(restored.data.is_file())
+                self.assertFalse((root / project_id / "input.csv").exists())
 
-    def test_csv_larger_than_fifty_megabytes_reads_only_requested_preview(self):
+    def test_huge_row_csv_uses_bounded_preview_and_estimated_overview(self):
         with tempfile.TemporaryDirectory() as temporary:
             source = Path(temporary) / "large.csv"
-            block = (b"a" * 1023 + b"\n") * 1024
+            row = b"a" * (1024 * 1024) + b"\n"
             with source.open("wb") as handle:
                 handle.write(b"text\n")
                 for _ in range(51):
-                    handle.write(block)
+                    handle.write(row)
             self.assertGreater(source.stat().st_size, 50 * 1024 * 1024)
             preview = preview_upload(source, source.name, n=5_000)
-            self.assertEqual(len(preview), 5_000)
+            overview = input_overview(source, source.name)
+            self.assertEqual(len(preview), 20)
             self.assertEqual(list(preview.columns), ["text"])
+            self.assertFalse(overview["rows_exact"])
+            self.assertEqual(overview["sampled_rows"], 20)
+            self.assertLessEqual(overview["recommended_chunk_rows"], 32)
+            self.assertGreaterEqual(overview["rows"], 45)
+            self.assertLessEqual(overview["rows"], 60)
 
     def test_progress_reports_completed_rows_for_packed_analysis_and_judge(self):
         self.project.model.pack_size = 2

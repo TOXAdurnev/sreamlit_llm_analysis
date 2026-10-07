@@ -40,7 +40,7 @@ def cached_input_overview(data: bytes | Path, filename: str, sheet: int | str,
 @st.cache_data(max_entries=2, show_spinner=False)
 def cached_preview(data: Path, filename: str, sheet: int | str,
                    signature: str) -> pd.DataFrame:
-    return preview_upload(data, filename, sheet, n=5_000)
+    return preview_upload(data, filename, sheet, n=20)
 
 
 @st.cache_data(max_entries=4, show_spinner=False)
@@ -354,18 +354,21 @@ elif local_state:
     context_data = Path(local_state).expanduser()
     context_filename = context_data.name
 context_rows = None
+context_overview = None
 if context_data and context_filename:
     try:
         context_sheet = st.session_state.get(f"cfg_sheet_{rev}", draft.model.input.sheet)
-        context_rows = cached_input_overview(
-            context_data, context_filename, context_sheet, file_signature(context_data))["rows"]
+        context_overview = cached_input_overview(
+            context_data, context_filename, context_sheet, file_signature(context_data))
+        context_rows = context_overview["rows"]
     except Exception:
         pass
 workspace_state = st.session_state.get("workspace_state", "new")
 state_label = {"saved": "Сохранённая версия", "draft": "Черновик",
                "new": "Новый проект"}.get(workspace_state, "Черновик")
 state_class = "saved" if workspace_state == "saved" else "new" if workspace_state == "new" else ""
-rows_label = (f"{context_rows:,}".replace(",", " ") + " строк"
+rows_label = (("≈ " if context_overview and not context_overview.get("rows_exact", True) else "")
+              + f"{context_rows:,}".replace(",", " ") + " строк"
               if context_rows is not None else "строки не определены")
 st.markdown(
     f'<div class="project-context"><span><strong>{html.escape(context_name)}</strong></span>'
@@ -393,7 +396,7 @@ with steps[0]:
     local_csv = st.text_input("Большой CSV: путь к файлу на этом компьютере",
                               value=str(draft.data) if isinstance(draft.data, Path) else "",
                               placeholder=r"C:\data\table.csv", key=f"cfg_local_csv_{rev}",
-                              help="CSV больше 50 МБ читается с диска порциями. Полная копия сохраняется в projects/.")
+                              help="CSV больше 50 МБ читается с исходного пути порциями. В projects/ сохраняются настройки и ссылка на файл, без копии CSV.")
     if uploaded is not None:
         filename, data = uploaded.name, uploaded.getvalue()
     elif local_csv.strip():
@@ -488,15 +491,25 @@ with steps[1]:
                             disabled=True, key=f"cfg_chunk_excel_{rev}")
             chunk_size = 0
         else:
-            large_csv = isinstance(data, Path)
-            data_size = data.stat().st_size if large_csv else len(data)
-            suggested_chunk = 5_000 if large_csv or data_size > 10 * 1024 * 1024 else 0
+            local_csv_mode = isinstance(data, Path)
+            data_size = data.stat().st_size if local_csv_mode else len(data)
+            large_csv = local_csv_mode and data_size > 50 * 1024 * 1024
+            safe_chunk = (int((context_overview or {}).get("recommended_chunk_rows", 5_000))
+                          if large_csv else 5_000)
+            suggested_chunk = safe_chunk if local_csv_mode or data_size > 10 * 1024 * 1024 else 0
             chunk_size = st.number_input("Строк в порции CSV (0 = читать целиком)",
-                                         min_value=1 if large_csv else 0,
+                                         min_value=1 if local_csv_mode else 0,
                                          value=int(st.session_state.get(f"cfg_chunk_{rev}",
                                                                         draft.model.chunk_size or suggested_chunk)),
-                                         step=500, key=f"cfg_chunk_{rev}",
-                                         help="5 000 — размер порции при чтении файла. Он не ограничивает общее число обрабатываемых строк.")
+                                         step=1 if safe_chunk < 500 else 500, key=f"cfg_chunk_{rev}",
+                                         help=(f"Для этого файла рекомендуется не больше {safe_chunk} строк на порцию "
+                                               "(ориентир около 32 МБ). Размер порции не ограничивает общий анализ."
+                                               if large_csv else
+                                               "5 000 — размер порции при чтении файла. Он не ограничивает общее число обрабатываемых строк."))
+            if large_csv:
+                average_mb = float((context_overview or {}).get("average_row_bytes", 0)) / 1024 / 1024
+                st.caption(f"Средний размер строки по выборке: около {average_mb:.2f} МБ. "
+                           f"Во время запуска размер порции будет автоматически ограничен до {safe_chunk} строк.")
     st.caption(f"План: {'все строки' if limit == 0 else f'первые {limit} строк'} · "
                f"{'порции по ' + str(chunk_size) + ' строк' if chunk_size else 'чтение целиком'}. "
                "Размер порции не меняет число строк анализа.")
@@ -1063,7 +1076,9 @@ with steps[3]:
     else:
         try:
             overview = cached_input_overview(data, filename, sheet, file_signature(data))
-            estimate = estimate_run(current_project, overview["rows"])
+            estimate_basis = (int(limit) if int(limit) and not overview.get("rows_exact", True)
+                              else overview["rows"])
+            estimate = estimate_run(current_project, estimate_basis)
             previous_result = st.session_state.get("last_result")
             previous_project = st.session_state.get("last_project")
             reusable_rows = reusable_analysis_rows(
@@ -1073,7 +1088,9 @@ with steps[3]:
             with st.container(border=True):
                 st.markdown(f"**{project_name}** · файл `{filename}`")
                 a, b, c, d = st.columns(4)
-                a.metric("Строк в файле", f"{overview['rows']:,}".replace(",", " "))
+                rows_prefix = "" if overview.get("rows_exact", True) else "≈ "
+                a.metric("Строк в файле" if overview.get("rows_exact", True) else "Оценка строк",
+                         rows_prefix + f"{overview['rows']:,}".replace(",", " "))
                 b.metric("Всего в результате", f"{estimate['rows']:,}".replace(",", " "))
                 c.metric("Уже готово", f"{reusable_rows:,}".replace(",", " "))
                 d.metric("Новых запросов", f"{remaining_estimate['requests']:,}".replace(",", " "))
@@ -1089,7 +1106,10 @@ with steps[3]:
                                "Фактическое время зависит от ограничений API.")
                 else:
                     st.caption("Время выполнения зависит от скорости и ограничений выбранного API.")
-            if 0 < int(limit) < overview["rows"]:
+            if not overview.get("rows_exact", True):
+                st.info(f"Для быстрого открытия количество строк оценено по первым "
+                        f"{overview.get('sampled_rows', 0)} строкам. Точное число появится после анализа.")
+            elif 0 < int(limit) < overview["rows"]:
                 st.warning(f"Сейчас будет обработано только {estimate['rows']} из {overview['rows']} строк: "
                            f"установлен лимит {limit}. Чтобы обработать весь файл, "
                            "поставьте 0 в поле «Всего строк для анализа» на вкладке «Модель».")
@@ -1102,9 +1122,11 @@ with steps[3]:
                 st.info("Большой CSV сейчас читается целиком. На вкладке «Модель» укажите "
                         "«Строк в порции CSV» = 5 000, чтобы читать файл частями.")
             missing = sum(overview["missing"].get(field, 0) for field in inputs)
+            missing_scope = ("во всём файле" if overview.get("rows_exact", True)
+                             else f"в первых {overview.get('sampled_rows', 0)} строках")
             st.caption(f"Колонки: {', '.join(inputs)} · "
                        f"модель: {'пробный режим' if provider == 'mock' else model_name} · "
-                       f"пустых значений в выбранных колонках: {missing}")
+                       f"пустых значений {missing_scope}: {missing}")
             if provider != "mock" and (input_price > 0 or output_price > 0):
                 st.info(f"Оценка затрат: около ${remaining_estimate['cost_usd']:.4f} по указанным ценам. "
                         "Фактическая стоимость зависит от токенов и ответов модели.")
@@ -1113,7 +1135,7 @@ with steps[3]:
         except Exception as exc:
             st.warning(f"Не удалось оценить объём работы: {exc}")
     st.divider()
-    st.caption("Конфиги, таблица и последний результат сохраняются в projects/. API-ключ используется только при запуске.")
+    st.caption("Конфиги и последний результат сохраняются в projects/. Для большого локального CSV сохраняется ссылка на исходный файл без создания копии. API-ключ используется только при запуске.")
     active_project_id = st.session_state.get("project_id")
     if active_project_id and resumable_run(current_project, active_project_id):
         st.info("Найдены готовые строки совместимого запуска. Анализ продолжится с первой необработанной строки.")
@@ -1169,9 +1191,11 @@ with steps[3]:
                     project_id = save_project(project)
                     st.session_state["project_id"] = project_id
                 resume_path = run_workspace(project_id)
-                total_rows = cached_input_overview(data, filename, sheet,
-                                                   file_signature(data))["rows"]
-                planned = min(total_rows, int(limit)) if int(limit) else total_rows
+                run_overview = cached_input_overview(data, filename, sheet,
+                                                       file_signature(data))
+                total_rows = run_overview["rows"]
+                planned = (int(limit) if int(limit) and not run_overview.get("rows_exact", True)
+                           else min(total_rows, int(limit)) if int(limit) else total_rows)
                 ready = reusable_analysis_rows(
                     previous_project, extendable_result, project, planned)
                 bar = st.progress(

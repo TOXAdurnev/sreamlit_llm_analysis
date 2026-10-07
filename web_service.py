@@ -11,12 +11,13 @@ import codecs
 import re
 import shutil
 import tempfile
+import sys
 import uuid
 import zipfile
 from dataclasses import dataclass
 from contextlib import nullcontext
 from collections import Counter
-from io import BytesIO
+from io import BytesIO, TextIOWrapper
 from pathlib import Path
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
@@ -36,6 +37,8 @@ ALLOWED_SUFFIXES = {".csv", ".xlsx"}
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024
 MAX_BUNDLE_BYTES = 150 * 1024 * 1024
 DISK_RESULT_BYTES = 10 * 1024 * 1024
+LARGE_PREVIEW_ROWS = 20
+TARGET_CHUNK_BYTES = 32 * 1024 * 1024
 PROJECTS_DIR = Path(os.environ.get(
     "LLM_TABLE_PROJECTS_DIR", str(ROOT / "projects")
 )).expanduser().resolve()
@@ -149,8 +152,44 @@ def _csv_separator(data: bytes | Path) -> str:
         return ","  # A CSV with only one column has no delimiter to detect.
 
 
+def _large_csv_profile(path: Path, sample_rows: int = LARGE_PREVIEW_ROWS) -> dict:
+    """Estimate row count and a memory-safe chunk size without scanning the whole CSV."""
+    size = path.stat().st_size
+    encoding = _csv_encoding(path)
+    separator = _csv_separator(path)
+    try:
+        csv.field_size_limit(min(sys.maxsize, 2**31 - 1))
+    except OverflowError:  # pragma: no cover - platform-specific C long size
+        csv.field_size_limit(2**31 - 1)
+    with path.open("rb") as raw:
+        source = TextIOWrapper(raw, encoding=encoding, errors="replace", newline="")
+        reader = csv.reader(source, delimiter=separator)
+        if next(reader, None) is None:
+            return {"rows": 0, "rows_exact": True, "sampled_rows": 0,
+                    "average_row_bytes": 0, "recommended_chunk_rows": 1}
+        header_bytes = raw.tell()
+        sampled = 0
+        for _row in reader:
+            sampled += 1
+            if sampled >= sample_rows:
+                break
+        consumed = max(raw.tell() - header_bytes, 1)
+        reached_end = sampled < sample_rows
+    average = max(math.ceil(consumed / max(sampled, 1)), 1)
+    data_bytes = max(size - header_bytes, 0)
+    estimated = sampled if reached_end else max(sampled, round(data_bytes / average))
+    recommended = max(1, min(5_000, TARGET_CHUNK_BYTES // average))
+    return {
+        "rows": int(estimated), "rows_exact": bool(reached_end),
+        "sampled_rows": sampled, "average_row_bytes": average,
+        "recommended_chunk_rows": int(recommended),
+    }
+
+
 def preview_upload(data: bytes | Path, filename: str, sheet: int | str = 0, n: int = 10) -> pd.DataFrame:
     suffix = validate_upload(data, filename)
+    if isinstance(data, Path) and data.stat().st_size > MAX_UPLOAD_BYTES:
+        n = min(int(n), LARGE_PREVIEW_ROWS)
     source = data if isinstance(data, Path) else BytesIO(data)
     if suffix == ".xlsx":
         return pd.read_excel(source, sheet_name=sheet, nrows=n)
@@ -158,11 +197,17 @@ def preview_upload(data: bytes | Path, filename: str, sheet: int | str = 0, n: i
 
 
 def input_overview(data: bytes | Path, filename: str, sheet: int | str = 0) -> dict:
-    """Return an exact row count and missing-value counts for a local upload."""
+    """Return exact statistics for regular files and a bounded estimate for a large local CSV."""
     suffix = validate_upload(data, filename)
     if suffix == ".xlsx":
         frame = pd.read_excel(BytesIO(data), sheet_name=sheet)
-        return {"rows": len(frame), "missing": frame.isna().sum().to_dict()}
+        return {"rows": len(frame), "missing": frame.isna().sum().to_dict(),
+                "rows_exact": True, "sampled_rows": len(frame),
+                "average_row_bytes": 0, "recommended_chunk_rows": 0}
+    if isinstance(data, Path) and data.stat().st_size > MAX_UPLOAD_BYTES:
+        profile = _large_csv_profile(data)
+        frame = preview_upload(data, filename, sheet, n=LARGE_PREVIEW_ROWS)
+        return {**profile, "missing": frame.isna().sum().to_dict()}
     rows = 0
     missing: dict[str, int] = {}
     source = data if isinstance(data, Path) else BytesIO(data)
@@ -171,7 +216,9 @@ def input_overview(data: bytes | Path, filename: str, sheet: int | str = 0) -> d
         rows += len(chunk)
         for key, count in chunk.isna().sum().items():
             missing[key] = missing.get(key, 0) + int(count)
-    return {"rows": rows, "missing": missing}
+    return {"rows": rows, "missing": missing, "rows_exact": True,
+            "sampled_rows": rows, "average_row_bytes": 0,
+            "recommended_chunk_rows": min(max(rows, 1), 5_000)}
 
 
 def preview_prompt(project: UserProject) -> list[dict]:
@@ -426,9 +473,16 @@ def _redact_errors(frame: pd.DataFrame, api_key: str | None) -> pd.DataFrame:
 def _data_digest(data: bytes | Path) -> str:
     digest = hashlib.sha256()
     if isinstance(data, Path):
+        stat = data.stat()
+        digest.update(json.dumps({
+            "path": str(data.resolve()), "size": stat.st_size,
+            "modified": stat.st_mtime_ns,
+        }, sort_keys=True).encode("utf-8"))
         with data.open("rb") as source:
-            for block in iter(lambda: source.read(1024 * 1024), b""):
-                digest.update(block)
+            digest.update(source.read(64 * 1024))
+            if stat.st_size > 64 * 1024:
+                source.seek(max(stat.st_size - 64 * 1024, 0))
+                digest.update(source.read(64 * 1024))
     else:
         digest.update(data)
     return digest.hexdigest()
@@ -627,14 +681,18 @@ def run_project(project: UserProject, api_key: str = "", *, temp_parent: Path | 
     with manager as temp:
         work = Path(temp)
         suffix = Path(project.filename).suffix.lower()
-        input_path = work / f"input{suffix}"
+        external_csv = isinstance(project.data, Path) and suffix == ".csv"
+        input_path = Path(project.data) if external_csv else work / f"input{suffix}"
         mc.input.file = str(input_path)
         mc.input.id_field = "auto"
         mc.output.dir = str(work)
         mc.output.checkpoint_file = "checkpoint.jsonl"
         mc.output.results_file = "results.csv" if mc.chunked else "results.xlsx"
         mc.output.resume = persistent
-        if not compatible or not input_path.is_file():
+        if external_csv and mc.chunked and project.data.stat().st_size > MAX_UPLOAD_BYTES:
+            safe_rows = _large_csv_profile(project.data)["recommended_chunk_rows"]
+            mc.chunk_size = max(1, min(int(mc.chunk_size), safe_rows))
+        if not external_csv and (not compatible or not input_path.is_file()):
             _write_input(project, input_path)
         pipeline = lp.run_pipeline(mc, pc, progress=progress)
         judge_df = None
@@ -849,20 +907,24 @@ def _save_large_project(project: UserProject, result: RunResult | None,
     target = _project_path(project_id, root)
     suffix = Path(project.filename).suffix.lower()
     input_member = f"input{suffix}"
-    source_was_in_target = (isinstance(project.data, Path) and
-                            project.data.parent.resolve() == target.resolve())
+    source_in_target = (isinstance(project.data, Path) and target.is_dir() and
+                        project.data.resolve() == (target / input_member).resolve())
     staging = Path(tempfile.mkdtemp(prefix=".saving-", dir=root))
     backup = root / f".backup-{project_id}"
     try:
         model_data = project.model.model_dump(exclude={"api_key"})
-        model_data["input"]["file"] = input_member
+        external_path = (str(project.data.resolve())
+                         if isinstance(project.data, Path) and not source_in_target else None)
+        model_data["input"]["file"] = external_path or input_member
         model_data["output"]["dir"] = "output"
         model_data["output"]["results_file"] = (
             result.output_name if result else
             ("results.csv" if project.model.chunked else "results.xlsx"))
         (staging / "project.json").write_text(json.dumps({
             "format_version": 1, "name": project.name, "filename": project.filename,
-            "input_member": input_member, "saved_at": datetime.now(timezone.utc).isoformat(),
+            "input_member": None if external_path else input_member,
+            "external_path": external_path,
+            "saved_at": datetime.now(timezone.utc).isoformat(),
             "disk_backed": True,
             "large_local_csv": isinstance(project.data, Path) and suffix == ".csv",
         }, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -871,9 +933,12 @@ def _save_large_project(project: UserProject, result: RunResult | None,
                                   ("judge.yaml", project.judge.model_dump())):
             (staging / filename).write_text(yaml.safe_dump(
                 payload, allow_unicode=True, sort_keys=False), encoding="utf-8")
-        if isinstance(project.data, Path):
-            shutil.copyfile(project.data, staging / input_member)
-        else:
+        if source_in_target:
+            try:
+                os.link(project.data, staging / input_member)
+            except OSError:
+                shutil.copyfile(project.data, staging / input_member)
+        elif not isinstance(project.data, Path):
             (staging / input_member).write_bytes(project.data)
         if result:
             output = staging / "output"
@@ -904,7 +969,7 @@ def _save_large_project(project: UserProject, result: RunResult | None,
             raise
         if backup.exists():
             shutil.rmtree(backup)
-        if source_was_in_target:
+        if source_in_target:
             project.data = target / input_member
         if result:
             prior = result.output_path
@@ -920,13 +985,22 @@ def _save_large_project(project: UserProject, result: RunResult | None,
 def load_saved_project(project_id: str, root: Path = PROJECTS_DIR) -> tuple[UserProject, RunResult | None]:
     path = _project_path(project_id, root)
     manifest = json.loads((path / "project.json").read_text(encoding="utf-8"))
-    if manifest.get("format_version") != 1 or manifest.get("input_member") not in {"input.csv", "input.xlsx"}:
+    input_member = manifest.get("input_member")
+    external_path = manifest.get("external_path")
+    if (manifest.get("format_version") != 1 or
+            (input_member not in {"input.csv", "input.xlsx"} and not external_path)):
         raise ValueError("Некорректный сохранённый проект.")
     if manifest.get("disk_backed") or manifest.get("large_local_csv"):
         model = ModelConfig.model_validate(yaml.safe_load((path / "model.yaml").read_text(encoding="utf-8")))
         model.api_key = None
-        input_member = manifest["input_member"]
-        project = UserProject(manifest["name"], manifest["filename"], path / input_member,
+        if external_path:
+            input_path = Path(external_path).expanduser()
+            if not input_path.is_file():
+                raise FileNotFoundError(
+                    f"Исходный CSV не найден: {input_path}. Укажите его новый путь на вкладке «Таблица».")
+        else:
+            input_path = path / input_member
+        project = UserProject(manifest["name"], manifest["filename"], input_path,
                               model, PromptConfig.model_validate(yaml.safe_load(
                                   (path / "prompt.yaml").read_text(encoding="utf-8"))),
                               JudgeConfig.model_validate(yaml.safe_load(
@@ -1038,34 +1112,26 @@ def save_draft_state(base: UserProject, widgets: dict, filename: str, data: byte
     path = _project_path(project_id, root)
     path.mkdir(parents=True, exist_ok=True)
     member = None
+    external_path = None
+    source_signature = None
     if data:
         suffix = validate_upload(data, filename)
-        member = ("input.csv" if isinstance(data, Path) and
-                  data.resolve() == (path / "input.csv").resolve()
-                  else f"draft_input{suffix}")
-        source = path / member
         if isinstance(data, Path):
-            source_signature = (str(data.resolve()), data.stat().st_size,
-                                data.stat().st_mtime_ns)
-            previous = None
-            manifest = path / "draft.json"
-            if manifest.is_file():
-                previous = json.loads(manifest.read_text(encoding="utf-8")).get("source_signature")
-            if data.resolve() != source.resolve() and (
-                    source_signature != tuple(previous or ()) or not source.is_file()):
+            external_path = str(data.resolve())
+            source_signature = (external_path, data.stat().st_size, data.stat().st_mtime_ns)
+        else:
+            member = f"draft_input{suffix}"
+            source = path / member
+            if not source.is_file() or source.read_bytes() != data:
                 temporary = path / f".{member}.tmp"
-                shutil.copyfile(data, temporary)
+                temporary.write_bytes(data)
                 os.replace(temporary, source)
-        elif not source.is_file() or source.read_bytes() != data:
-            temporary = path / f".{member}.tmp"
-            temporary.write_bytes(data)
-            os.replace(temporary, source)
     payload = {
         "format_version": 1,
         "name": str(widgets.get(f"cfg_name_{revision}", base.name)).strip() or "Новый проект",
         "saved_at": datetime.now(timezone.utc).isoformat(),
-        "filename": filename, "input_member": member, "revision": revision,
-        "source_signature": source_signature if isinstance(data, Path) else None,
+        "filename": filename, "input_member": member, "external_path": external_path,
+        "revision": revision, "source_signature": source_signature,
         "base_model": base.model.model_dump(exclude={"api_key"}),
         "base_prompt": base.prompt.model_dump(), "base_judge": base.judge.model_dump(),
         "widgets": {key: value for key, value in widgets.items()
@@ -1083,11 +1149,19 @@ def load_draft_state(project_id: str, root: Path = PROJECTS_DIR) -> tuple[UserPr
     if draft.get("format_version") != 1:
         raise ValueError("Неподдерживаемая версия черновика.")
     member = draft.get("input_member")
+    external_path = draft.get("external_path")
     if member not in (None, "draft_input.csv", "draft_input.xlsx", "input.csv"):
         raise ValueError("Некорректный файл черновика.")
-    data_path = path / member if member else None
-    data = (data_path if data_path.stat().st_size > MAX_UPLOAD_BYTES
-            else data_path.read_bytes()) if data_path else b""
+    if external_path:
+        data_path = Path(external_path).expanduser()
+        if not data_path.is_file():
+            raise FileNotFoundError(
+                f"Исходный CSV не найден: {data_path}. Укажите его новый путь на вкладке «Таблица».")
+        data = data_path
+    else:
+        data_path = path / member if member else None
+        data = (data_path if data_path and data_path.stat().st_size > MAX_UPLOAD_BYTES
+                else data_path.read_bytes()) if data_path else b""
     model = ModelConfig.model_validate(draft["base_model"])
     model.api_key = None
     base = UserProject(draft["name"], draft.get("filename", ""), data, model,
